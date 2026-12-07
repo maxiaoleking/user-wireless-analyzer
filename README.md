@@ -25,6 +25,7 @@ Python 依赖：**仅标准库**（`report.py` 的 Excel 需 `openpyxl`）。
 桌面端采用**单一入口、一键全量取证**（无模式三选一、无中间确认停顿），配色参照新版 HPE Aruba Networking Central 浅色风格：
 
 1. 启动已构建的 App：`open app/build/空口归因.app`（或本地浏览器调试：`/usr/local/bin/python3 app/server.py --port 8765`）。
+   Windows：解压 `空口归因-3.0.0-Win10-x64.zip` 后双击根目录 `空口归因.exe`（单文件 GUI 启动器，无条件依赖）。
 2. 填写「故障终端 MAC」和/或「指定 AP 名称」、AC IP（支持多台 cluster）、只读账号密码，点击**「开始一键 6 维取证」**：
    - **MAC 在线（含 `L2_ONLY_NO_IP`）**：自动定位 UAC/AAC → 直接多轮采集全栈 6 维证据 → 输出 6 维健康矩阵与 6 Tab 报告。
    - **MAC 离线**：自动跨 AC 拉取 `trail-info` / `user-log` / 降级 `auth-tracebuf` / 黑名单 / AAA / Cluster 健康；若 24h 内有历史关联 AP（或用户填了 AP 名），自动补采该 AP 空口基线并合并出报告。
@@ -79,6 +80,9 @@ bash app/build.sh
 # Windows 10/11 x64 零依赖绿色包，产出 ZIP（内含官方嵌入式 Python 3.12 + openpyxl）
 bash app/build_win10.sh
 #   → app/build/空口归因-3.0.0-Win10-x64.zip
+#   可选：若 PATH 中存在 mingw-w64 或 llvm-mingw（x86_64-w64-mingw32-clang/gcc），
+#         脚本会自动额外编译单文件 GUI 启动器「空口归因.exe」（无控制台、不依赖 VBS）。
+#         未安装时自动跳过，仅保留 VBS/BAT 启动器，不影响功能。
 ```
 
 > `app/build/pydeps` 需先准备 `openpyxl`（架构无关）：

@@ -13,12 +13,12 @@ OUT_ZIP="$B/空口归因-3.0.0-Win10-x64.zip"
 
 mkdir -p "$B/cache"
 
-echo "[1/6] 获取官方 Python ${WIN_PYVER} Windows x64 Embeddable 运行时"
+echo "[1/7] 获取官方 Python ${WIN_PYVER} Windows x64 Embeddable 运行时"
 if [ ! -f "$B/cache/$WIN_ZIP" ]; then
   curl -fL --retry 3 -o "$B/cache/$WIN_ZIP" "$WIN_URL"
 fi
 
-echo "[2/6] 组装 Windows 10 目录结构"
+echo "[2/7] 组装 Windows 10 目录结构"
 rm -rf "$STAGE"
 mkdir -p "$STAGE/python" "$STAGE/pydeps" "$STAGE/app/web"
 unzip -q -o "$B/cache/$WIN_ZIP" -d "$STAGE/python"
@@ -32,7 +32,7 @@ python312.zip
 import site
 PTH
 
-echo "[3/6] 同步纯 Python 依赖 (openpyxl) 与 v3.0.0 全量业务代码"
+echo "[3/7] 同步纯 Python 依赖 (openpyxl) 与 v3.0.0 全量业务代码"
 if [ ! -d "$B/pydeps/openpyxl" ]; then
   echo "ERROR: 缺少 $B/pydeps/openpyxl，请先安装 openpyxl 到 $B/pydeps" >&2
   exit 1
@@ -45,7 +45,7 @@ for f in aruba_ro.py locate.py collect.py analyze.py report.py; do
   cp "$TOOLCHAIN/$f" "$STAGE/app/"
 done
 
-echo "[4/6] 生成 Windows 图标 AppIcon.ico"
+echo "[4/7] 生成 Windows 图标 AppIcon.ico"
 if [ -f icon.png ]; then
   TMP_PNG="$B/cache/icon_256.png"
   sips -z 256 256 icon.png --out "$TMP_PNG" >/dev/null
@@ -60,7 +60,39 @@ with open(sys.argv[2], "wb") as f:
 PY
 fi
 
-echo "[5/6] 生成 Windows 启动器、一键安装/卸载脚本与使用说明"
+echo "[5/7] 编译单文件启动器 空口归因.exe (可选: 需 mingw-w64 或 llvm-mingw 工具链)"
+MINGW_CC=""
+for c in x86_64-w64-mingw32-clang x86_64-w64-mingw32-gcc; do
+  if command -v "$c" >/dev/null 2>&1; then MINGW_CC="$(command -v "$c")"; break; fi
+done
+if [ -z "$MINGW_CC" ]; then
+  for d in "$HOME"/.local/opt/llvm-mingw*/bin /opt/homebrew/bin /usr/local/bin; do
+    for c in x86_64-w64-mingw32-clang x86_64-w64-mingw32-gcc; do
+      if [ -x "$d/$c" ]; then MINGW_CC="$d/$c"; break 2; fi
+    done
+  done
+fi
+if [ -n "$MINGW_CC" ]; then
+  RC=""
+  for r in "$(dirname "$MINGW_CC")/x86_64-w64-mingw32-windres" "$(dirname "$MINGW_CC")/llvm-windres"; do
+    if [ -x "$r" ]; then RC="$r"; break; fi
+  done
+  printf '1 ICON "AppIcon.ico"\n' > "$B/cache/launcher.rc"
+  RES=""
+  if [ -n "$RC" ]; then
+    if ( cd "$STAGE" && "$RC" -i "$B/cache/launcher.rc" -o "$B/cache/launcher_res.o" -O coff --include-dir . ); then
+      RES="$B/cache/launcher_res.o"
+    else
+      echo "   warn: 图标资源编译失败, 将生成无图标 exe"
+    fi
+  fi
+  "$MINGW_CC" -O2 -s -mwindows -o "$STAGE/空口归因.exe" win/launcher.c $RES
+  ls -lh "$STAGE/空口归因.exe"
+else
+  echo "   跳过: 未找到 mingw-w64 工具链 (brew install mingw-w64 或 llvm-mingw)，保留 VBS/BAT 启动器"
+fi
+
+echo "[6/7] 生成 Windows 启动器、一键安装/卸载脚本与使用说明"
 python3 - "$STAGE" "$PWD/win" <<'PY'
 import os, sys
 stage, win_dir = sys.argv[1], sys.argv[2]
@@ -130,8 +162,8 @@ readme_win = """\
   3. 自动安装到 %LOCALAPPDATA%\\Programs\\AirtimeAnalyzer，并在桌面与开始菜单创建「空口归因」快捷方式，安装后自动启动。
 
   【方式 B：绿色免安装直接运行】
-  1. 解压后直接双击「启动空口归因.vbs」（无黑框，直接弹出独立应用窗口）。
-  2. 若所在电脑企业组策略禁用了 VBS，请双击「启动空口归因.bat」启动。
+  1. 解压后双击根目录「空口归因.exe」（单文件 GUI 启动器，无控制台黑框，不依赖 Windows Script Host）。
+  2. 若无「空口归因.exe」，双击「启动空口归因.vbs」；若企业组策略禁用了 VBS，则双击「启动空口归因.bat」。
 
 三、数据归档与安全边界
   - 所有取证源数据、Excel/HTML 报告归档在本机：%LOCALAPPDATA%\\AirtimeAnalyzer\\runs\\
@@ -144,7 +176,7 @@ readme_win = """\
 write_crlf(os.path.join(stage, "Win10安装与使用说明.txt"), readme_win, encoding="utf-8-sig")
 PY
 
-echo "[6/6] 打包通用 Win10 ZIP 分发包 (UTF-8 标准标志位，防止 Win10 解压中文乱码)"
+echo "[7/7] 打包通用 Win10 ZIP 分发包 (UTF-8 标准标志位，防止 Win10 解压中文乱码)"
 rm -f "$OUT_ZIP"
 python3 - "$B/win10" "$OUT_ZIP" <<'PY'
 import os, sys, zipfile
