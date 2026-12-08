@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""空口归因 App 本地服务层 v3.0.0: 全栈 6 维一键全量只读取证（L1 射频 -> L7 会话与上游定界）。
+# -*- coding: utf-8 -*-
+"""空口归因 App 本地服务层 v4.0.0: ArubaOS 8 全栈 6 维因果只读取证工作台。
 
-密码仅驻留本次任务内存, 绝不落盘; 任务完成后立即清空密码。
-任务产物归档到 ~/Library/Application Support/AirtimeAnalyzer/runs/。
+v4.0.0 升级:
+  * UAC / AAC 双平面 + Tunnel / Bridge 转发模式上下文全链路贯通 (locate -> collect -> analyze -> report)
+  * Cluster 成员自动发现开关，单 MD IP 自动覆盖整套集群
+  * 新增 `/api/import` 离线源数据 JSON 导入回放接口（现场隔离网采集、本机一键深度复盘）
+  * 密码仅驻留本次任务内存, 绝不落盘; 任务完成后立即清空密码
 """
 import argparse
 import json
@@ -34,7 +38,7 @@ import analyze as analyze_mod
 import report as report_mod
 
 APP_NAME = "AirtimeAnalyzer"
-VERSION = "3.1.0"
+VERSION = "4.0.0"
 
 
 def default_data_dir():
@@ -114,9 +118,9 @@ def tlog(t, msg):
 def public_meta(t):
     m = {k: t.get(k) for k in (
         "id", "created", "mac", "ap_name", "hosts", "user", "phase", "step_text",
-        "verdict", "bssid", "essid", "collect_host", "user_host",
-        "rounds", "interval", "max_stations", "auto_focus", "verify_tls", "error",
-        "started", "finished", "attribution", "primary_layer", "headline")}
+        "verdict", "bssid", "essid", "forwarding_mode", "collect_host", "user_host",
+        "rounds", "interval", "max_stations", "auto_focus", "auto_cluster", "verify_tls",
+        "error", "started", "finished", "attribution", "primary_layer", "headline")}
     m["has_raw"] = os.path.exists(os.path.join(t["dir"], "collect_run.json"))
     m["has_offline"] = os.path.exists(os.path.join(t["dir"], "offline_evidence.json"))
     m["has_analysis"] = os.path.exists(os.path.join(t["dir"], "analysis.json"))
@@ -170,17 +174,18 @@ def load_history():
 
 
 def new_task(mac, ap_name, hosts, user, password, rounds, interval, auto_focus,
-             verify_tls=False):
+             verify_tls=False, auto_cluster=True):
     tid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     d = os.path.join(RUNS_DIR, tid)
     os.makedirs(d, exist_ok=True)
     t = {"id": tid, "dir": d, "created": time.strftime("%Y-%m-%d %H:%M:%S"),
          "mac": mac, "ap_name": ap_name, "hosts": hosts, "user": user,
          "password": password, "phase": "locating", "step_text": "初始化定位",
-         "verdict": None, "bssid": None, "essid": None,
+         "verdict": None, "bssid": None, "essid": None, "forwarding_mode": None,
          "collect_host": None, "user_host": None,
          "rounds": rounds, "interval": interval, "max_stations": 0,
-         "auto_focus": bool(auto_focus), "verify_tls": bool(verify_tls),
+         "auto_focus": bool(auto_focus), "auto_cluster": bool(auto_cluster),
+         "verify_tls": bool(verify_tls),
          "error": None, "attribution": None,
          "primary_layer": None, "headline": None,
          "started": time.strftime("%Y-%m-%d %H:%M:%S"), "finished": None,
@@ -231,7 +236,13 @@ def _do_ap_collect(t, collect_host, ap_name, victim_mac="", user_host="", max_st
         if rc != 0 or not os.path.exists(raw):
             return None, "采集失败 rc=%s (详见日志)" % rc
         with open(raw, encoding="utf-8") as f:
-            n_snaps = len(json.load(f).get("snaps", []))
+            rdata = json.load(f)
+            n_snaps = len(rdata.get("snaps", []))
+            rmeta = rdata.get("meta") or {}
+            if rmeta.get("host"):
+                t["collect_host"] = rmeta["host"]
+            if rmeta.get("user_host"):
+                t["user_host"] = rmeta["user_host"]
         t["rounds_done"] = n_snaps
         t["elapsed"] = round(time.time() - t["t0"], 1)
         if n_snaps < 2:
@@ -242,36 +253,32 @@ def _do_ap_collect(t, collect_host, ap_name, victim_mac="", user_host="", max_st
 
 
 def run_full_pipeline(t):
-    """一键全量取证流水线（无中间确认停顿）:
-      1) 填了 MAC:
-         - 在线 -> 自动定位 UAC/AAC + 高密检测 -> 直接采集全部空口/微突发/同频/终端证据 -> 4 层定界
-         - 离线 -> 自动跨 AC 拉取历史连接证据 -> 若用户填了 AP 或最近 24h 有历史 AP, 自动补采该 AP 空口基线 -> 合并 4 层定界
-      2) 只填了 AP:
-         - 自动路由 AP 归属 AAC -> 直接采集该 AP 全量空口/微突发/同频/客户端 -> 4 层定界
-    """
+    """一键全量取证流水线（无中间确认停顿，支持 Cluster 自动发现 + UAC/AAC 双平面 + Bridge/Tunnel 感知）"""
     try:
         mac = t.get("mac") or ""
         user_ap = t.get("ap_name") or ""
-
         vtls = bool(t.get("verify_tls"))
+        aclu = bool(t.get("auto_cluster", True))
+
         # ---- 分支 1: 仅填 AP 名称 ----
         if not mac:
-            set_phase(t, "locating", step_text="查找 AP 归属控制器")
+            set_phase(t, "locating", step_text="查找 AP 归属控制器(AAC)")
             tlog(t, "一键全量取证(AP 体检): AP=%s hosts=%s" % (user_ap, ",".join(t["hosts"])))
-            chost, db = locate_mod.resolve_ap_host(
+            chost, _db = locate_mod.resolve_ap_host(
                 t["hosts"], t["user"], t["password"], user_ap,
-                timeout=30.0, logger=lambda msg: tlog(t, msg), verify_tls=vtls)
+                timeout=30.0, logger=lambda msg: tlog(t, msg),
+                verify_tls=vtls, auto_cluster=aclu)
             if not chost:
-                set_phase(t, "not_found", error="所有给定 AC 的 ap database 中均未找到 AP %s" % user_ap)
+                set_phase(t, "not_found", error="已查询 AC 的 ap database 中均未找到 AP %s" % user_ap)
                 return
             t.update(collect_host=chost, ap_name=user_ap)
-            tlog(t, "AP %s 归属控制器: %s，直接开始全量空口采集…" % (user_ap, chost))
-            set_phase(t, "collecting", step_text="采集中（AP 全量空口与同频）")
+            tlog(t, "AP %s 归属控制器(AAC): %s，开始全量空口与频谱采集…" % (user_ap, chost))
+            set_phase(t, "collecting", step_text="采集中（AP 全量空口、底噪与重叠邻居）")
             raw, err = _do_ap_collect(t, chost, user_ap, max_st=(FOCUS_MAX_STATIONS if t["auto_focus"] else 0))
             if err:
                 set_phase(t, "failed", error=err)
                 return
-            set_phase(t, "analyzing", step_text="6 维全栈定界分析与报告生成")
+            set_phase(t, "analyzing", step_text="6 维因果定界分析与处方生成")
             o = analyze_mod.analyze(raw, verbose=False)
             _finalize_analysis(t, o)
             tlog(t, "完成: %s" % t.get("headline"))
@@ -279,7 +286,7 @@ def run_full_pipeline(t):
             return
 
         # ---- 分支 2: 填了 MAC（主路径） ----
-        set_phase(t, "locating", step_text="跨 AC 定位终端 MAC")
+        set_phase(t, "locating", step_text="跨集群定位 UAC(用户面) 与 AAC(射频面)")
         tlog(t, "一键全量取证开始: MAC=%s%s hosts=%s" % (
             mac, (" AP=%s" % user_ap) if user_ap else "", ",".join(t["hosts"])))
         lraw = os.path.join(t["dir"], "locate_raw")
@@ -287,53 +294,66 @@ def run_full_pipeline(t):
         loc = locate_mod.locate(
             t["hosts"], t["user"], t["password"], mac,
             timeout=30.0, outdir=lraw, logger=lambda msg: tlog(t, msg),
-            verify_tls=vtls)
+            verify_tls=vtls, auto_cluster=aclu)
         t["locate_result"] = loc
         with open(os.path.join(t["dir"], "locate.json"), "w", encoding="utf-8") as f:
             json.dump(loc, f, ensure_ascii=False, indent=1)
         t["verdict"] = loc.get("verdict")
+        if loc.get("auto_discovered_hosts"):
+            t["hosts"] = list(dict.fromkeys(list(t["hosts"]) + list(loc["auto_discovered_hosts"])))
 
-        # 2A) 在线命中 (含 L2_ONLY_NO_IP DHCP/L3 实锤): 不停顿, 直接进入全量采集
+        # 2A) 在线命中 (FOUND 或 Tunnel 下的 L2_ONLY_NO_IP)
         if loc.get("verdict") in ("FOUND", "L2_ONLY_NO_IP"):
             l2_dhcp = bool(loc.get("l2_only_dhcp_fault") or loc.get("verdict") == "L2_ONLY_NO_IP")
+            bridge_l2 = bool(loc.get("bridge_mode_l2_only"))
+            fmode = loc.get("forwarding_mode")
             ap_name = loc.get("ap_name")
             radios = ((loc.get("ap_info") or {}).get("radios") or [])
             tot_cli = sum(r.get("clients", 0) for r in radios if r.get("parsed"))
             max_st = FOCUS_MAX_STATIONS if (t["auto_focus"] and tot_cli > HIGH_DENSITY_CLIENTS) else 0
+            uac_h = loc.get("uac_host") or loc.get("found_on")
+            aac_h = loc.get("collect_host")
             t.update(ap_name=ap_name, bssid=loc.get("bssid"), essid=loc.get("essid"),
-                     collect_host=loc.get("collect_host"), user_host=loc.get("found_on"),
+                     forwarding_mode=fmode, collect_host=aac_h, user_host=uac_h,
                      max_stations=max_st)
-            tlog(t, "定位成功(%s): AP=%s (当前 %d 客户端) UAC=%s AAC=%s IPv4=%s%s" % (
-                loc.get("verdict"), ap_name, tot_cli, t["user_host"], t["collect_host"],
-                "无(L2已关联但无L3表项)" if l2_dhcp else ("有" if loc.get("has_ipv4") else "缺失"),
+            tlog(t, "定位成功(%s): AP=%s (%s 模式, %d 客户端) UAC=%s AAC=%s IPv4=%s%s" % (
+                loc.get("verdict"), ap_name, fmode or "Tunnel", tot_cli, uac_h, aac_h,
+                "Bridge本地桥接(无AC L3表)" if bridge_l2 else ("无(L2已关联但无L3 IP)" if l2_dhcp else ("有" if loc.get("has_ipv4") else "缺失")),
                 " [高密自动聚焦 Top%d]" % max_st if max_st else ""))
             if loc.get("roam_warning"):
                 tlog(t, "WARN " + loc["roam_warning"])
-            set_phase(t, "collecting", step_text="采集中（6 维全栈：空口/MCS + 会话D/Y + AP/Cluster）")
-            em = {"locate_audit": loc.get("command_audit") or []}
+            set_phase(t, "collecting", step_text="双平面采集中（AAC 空口/双向MCS + UAC 双向会话/认证）")
+            em = {
+                "locate_audit": loc.get("command_audit") or [],
+                "forwarding_mode": fmode,
+                "bridge_mode_l2_only": bridge_l2,
+                "uac_host": uac_h,
+                "locate_user": loc.get("user_rows") or ([loc["user"]] if loc.get("user") else []),
+            }
             if l2_dhcp:
                 em["l2_only_dhcp_fault"] = True
             raw, err = _do_ap_collect(
-                t, t["collect_host"], ap_name, victim_mac=mac,
-                user_host=t["user_host"] or "", max_st=max_st,
+                t, aac_h, ap_name, victim_mac=mac,
+                user_host=uac_h or "", max_st=max_st,
                 extra_meta=em)
             if err:
                 set_phase(t, "failed", error=err)
                 return
-            set_phase(t, "analyzing", step_text="6 维全栈定界分析与报告生成")
+            set_phase(t, "analyzing", step_text="6 维因果定界分析与处方生成")
             o = analyze_mod.analyze(raw, verbose=False)
             _finalize_analysis(t, o)
             tlog(t, "完成: %s (窗口=%.1fs)" % (t.get("headline"), o.get("window_s", 0)))
             set_phase(t, "done", step_text="已完成")
             return
 
-        # 2B) 离线(NOT_FOUND): 自动跨 AC 历史取证 + 若用户填了 AP 或最近 24h 有历史 AP 则自动补采该 AP 空口基线
+        # 2B) 离线(NOT_FOUND): 跨集群历史取证 + 24h 内关联 AP 自动补采空口基线
         if loc.get("verdict") == "NOT_FOUND":
-            set_phase(t, "collecting", step_text="终端离线 · 跨 AC 拉取连接历史证据")
-            tlog(t, "终端当前不在线，自动跨 AC 拉取 trail-info / auth-tracebuf / 黑名单…")
+            set_phase(t, "collecting", step_text="终端离线 · 跨集群拉取认证/Trail 历史证据")
+            tlog(t, "终端当前不在线，自动跨集群拉取 trail-info / auth-tracebuf / user-log / 黑名单…")
             oe = locate_mod.offline_evidence(
                 t["hosts"], t["user"], t["password"], mac,
-                timeout=30.0, logger=lambda msg: tlog(t, msg), verify_tls=vtls)
+                timeout=30.0, logger=lambda msg: tlog(t, msg),
+                verify_tls=vtls, auto_cluster=aclu)
             with open(os.path.join(t["dir"], "offline_evidence.json"), "w", encoding="utf-8") as f:
                 json.dump(oe, f, ensure_ascii=False, indent=1)
 
@@ -350,7 +370,8 @@ def run_full_pipeline(t):
             if target_ap:
                 chost, _ = locate_mod.resolve_ap_host(
                     t["hosts"], t["user"], t["password"], target_ap,
-                    timeout=30.0, logger=lambda msg: tlog(t, msg), verify_tls=vtls)
+                    timeout=30.0, logger=lambda msg: tlog(t, msg),
+                    verify_tls=vtls, auto_cluster=aclu)
                 if chost:
                     t.update(ap_name=target_ap, collect_host=chost)
                     set_phase(t, "collecting", step_text="补采历史关联 AP (%s) 空口基线" % target_ap)
@@ -362,9 +383,9 @@ def run_full_pipeline(t):
                     if ap_err:
                         tlog(t, "WARN 补采历史 AP 空口失败(%s)，保留离线历史证据继续分析" % ap_err)
                 else:
-                    tlog(t, "WARN 未在给定 AC 中找到 AP %s 的归属控制器，仅输出离线历史证据" % target_ap)
+                    tlog(t, "WARN 未在已查询 AC 中找到 AP %s 的归属控制器，仅输出离线历史证据" % target_ap)
 
-            set_phase(t, "analyzing", step_text="合并离线与空口证据 · 6 维全栈定界")
+            set_phase(t, "analyzing", step_text="合并离线与空口证据 · 6 维因果定界")
             if raw:
                 o = analyze_mod.analyze(raw, verbose=False, offline_data=oe)
             else:
@@ -389,7 +410,7 @@ def run_full_pipeline(t):
 
 def run_reanalyze(t):
     try:
-        set_phase(t, "analyzing", step_text="重新分析已留存源数据")
+        set_phase(t, "analyzing", step_text="使用 v4.0.0 因果引擎重新分析源数据")
         raw = os.path.join(t["dir"], "collect_run.json")
         off = os.path.join(t["dir"], "offline_evidence.json")
         oe = None
@@ -413,8 +434,47 @@ def run_reanalyze(t):
         set_phase(t, "failed", error=str(e)[:300])
 
 
-def start_thread(fn, t):
-    th = threading.Thread(target=fn, args=(t,), daemon=True)
+def run_import_json(t, payload, filename):
+    """导入离线采集 JSON (collect_*.json / offline_evidence.json / analysis.json) 并输出全套报告。"""
+    try:
+        set_phase(t, "analyzing", step_text="解析导入的源数据 (%s)" % filename)
+        tlog(t, "离线导入文件: %s" % filename)
+        if isinstance(payload, dict) and "snaps" in payload and "meta" in payload:
+            raw_p = os.path.join(t["dir"], "collect_run.json")
+            with open(raw_p, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=1)
+            pm = payload.get("meta") or {}
+            t["mac"] = pm.get("victim_mac") or ""
+            t["ap_name"] = pm.get("ap") or ""
+            t["hosts"] = [pm.get("host")] if pm.get("host") else []
+            t["rounds"] = len(payload.get("snaps") or [])
+            o = analyze_mod.analyze(raw_p, verbose=False)
+        elif isinstance(payload, dict) and "per_host" in payload and "mac" in payload:
+            off_p = os.path.join(t["dir"], "offline_evidence.json")
+            with open(off_p, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=1)
+            t["mac"] = payload.get("mac") or ""
+            t["hosts"] = payload.get("hosts") or list((payload.get("per_host") or {}).keys())
+            o = analyze_mod.analyze_offline(payload)
+        elif isinstance(payload, dict) and "diagnosis" in payload and "verdict" in payload:
+            pm = payload.get("meta") or {}
+            t["mac"] = pm.get("victim_mac") or ""
+            t["ap_name"] = pm.get("ap") or ""
+            t["hosts"] = [pm.get("host")] if pm.get("host") else (pm.get("hosts") or [])
+            o = payload
+        else:
+            set_phase(t, "failed", error="无法识别的 JSON 结构（支持 collect_*.json、offline_evidence.json 或 analysis.json）")
+            return
+        _finalize_analysis(t, o)
+        tlog(t, "离线回放分析完成: %s" % t.get("headline"))
+        set_phase(t, "done", step_text="已完成")
+    except Exception as e:
+        tlog(t, "导入分析失败: %s" % str(e)[:300])
+        set_phase(t, "failed", error=str(e)[:300])
+
+
+def start_thread(fn, *args):
+    th = threading.Thread(target=fn, args=args, daemon=True)
     th.start()
 
 
@@ -445,9 +505,9 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def _json_body(self):
+    def _json_body(self, max_bytes=1 << 20):
         n = int(self.headers.get("Content-Length") or 0)
-        if n > 1 << 20:
+        if n > max_bytes:
             raise ValueError("body too large")
         return json.loads(self.rfile.read(n) or b"{}")
 
@@ -533,11 +593,26 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(u.query)
         if not self._authed(qs):
             return self._send(401, {"error": "bad token"})
-        try:
-            body = self._json_body()
-        except (ValueError, json.JSONDecodeError):
-            return self._send(400, {"error": "bad json"})
         path = u.path
+        max_b = (32 << 20) if path == "/api/import" else (1 << 20)
+        try:
+            body = self._json_body(max_bytes=max_b)
+        except (ValueError, json.JSONDecodeError):
+            return self._send(400, {"error": "请求 JSON 格式无效或体积超限(上限 32MB)"})
+
+        if path == "/api/import":
+            payload = body.get("payload")
+            fname = str(body.get("filename") or "import.json")[:80]
+            if not isinstance(payload, dict):
+                return self._send(400, {"error": "导入内容必须是有效的 JSON 对象"})
+            with STATE_LOCK:
+                err = busy_error()
+                if err:
+                    return self._send(409, {"error": err})
+                t = new_task("", "", [], "offline-import", None, 0, 0, True)
+                ACTIVE["id"] = t["id"]
+            start_thread(run_import_json, t, payload, fname)
+            return self._send(200, {"id": t["id"]})
 
         if path in ("/api/start", "/api/locate"):
             raw_mac = (body.get("mac") or "").strip()
@@ -547,6 +622,7 @@ class Handler(BaseHTTPRequestHandler):
             user = (body.get("user") or "").strip()
             password = body.get("password") or ""
             auto_focus = body.get("auto_focus", True)
+            auto_cluster = body.get("auto_cluster", True)
             verify_tls = bool(body.get("verify_tls", False))
             if not mac and not ap_name:
                 return self._send(400, {"error": "请至少填写「故障终端 MAC」或「目标 AP 名称」之一"})
@@ -573,7 +649,7 @@ class Handler(BaseHTTPRequestHandler):
                 if err:
                     return self._send(409, {"error": err})
                 t = new_task(mac, ap_name, hosts, user, password, rounds, interval, auto_focus,
-                             verify_tls=verify_tls)
+                             verify_tls=verify_tls, auto_cluster=auto_cluster)
                 ACTIVE["id"] = t["id"]
             start_thread(run_full_pipeline, t)
             return self._send(200, {"id": t["id"]})

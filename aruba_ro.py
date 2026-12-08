@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ArubaOS REST 只读客户端（通用，不硬编码任何设备常量）。
+"""ArubaOS 8.x REST 只读客户端与会话复用池（v4.0.0，通用，不硬编码任何设备常量）。
 
-实测结论（Aruba7008 / AOS 8.10.0.16 LSR）:
+实测铁律（Aruba7008 / 72xx / 90xx / VMC · AOS 8.6–8.12 LSR）:
   * 管理 REST 在 4343; 443 只是 Apache 302 跳转 -> 必须端口自适应
   * login 强制 form-encoded; 返回 UIDARUBA + X-CSRF-Token + SESSION Cookie
-  * showcommand 返回 **结构化 JSON**: {<表名>: [ {列:值} ], "_meta": [列名], "_data": [图例行]}
-    —— 早期按 "_data" 行数组解析会只拿到图例, 表体全丢 (假阴性)
-  * 部分命令返回 **0 字节空响应** (如 show interface brief / 无参 client-table) -> 必须显式报错
-  * 命令里的 `| include ...` 管道被 REST 忽略, 返回全量 -> 必须客户端过滤
-仅使用标准库。全部命令为 show 类只读, 不下发任何配置。
+  * showcommand 返回 **结构化 JSON**: {<表名>: [ {列:值} ], "_meta": [列名], "_data": [图例/文本行]}
+    —— 仅按 "_data" 解析会漏表体, 仅按表体解析会漏纯文本命令 -> 双轨提取
+  * 部分命令返回 **0 字节空响应** (如未使能特性 / 空表变体) -> 显式抛 EmptyResponse
+  * 命令里的 `| include ...` 管道被 REST 忽略, 返回全量 -> 代码级拦截管道并统一客户端过滤
+  * 长周期采样若遇 UIDARUBA 会话超时 (HTTP 401/403), 自动单次重登续期, 避免整轮采集中断
+仅使用标准库。代码级强制 `^show\\s+` 只读白名单, 零配置下发, 绝不执行 write memory。
 """
+import html
 import json
 import os
 import re
@@ -22,7 +24,7 @@ import urllib.parse
 import urllib.request
 from http.cookiejar import CookieJar
 
-# 内网地址必须绕过沙箱代理
+# 内网 AC 地址必须绕过环境变量代理
 for _k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY",
            "all_proxy", "ALL_PROXY"):
     os.environ.pop(_k, None)
@@ -56,7 +58,7 @@ def validate_readonly_cmd(command):
 
 
 def validate_cli_arg(value, label="参数"):
-    """校验拼接进 show 命令的动态参数 (AP名/Role/Profile), 阻断空格与注入字符。"""
+    """校验拼接进 show 命令的动态参数 (AP名/Role/Profile/MAC/IP), 阻断空格与注入字符。"""
     if not isinstance(value, str) or not value.strip():
         raise ArubaError("%s 不能为空" % label)
     v = value.strip()
@@ -99,7 +101,7 @@ class Result(object):
     def meta(self):
         """{表名: [列名]}"""
         out = {}
-        for k, v in self.obj.items():
+        for k in self.obj.keys():
             if k.startswith("_"):
                 continue
             out[k] = self.obj.get("_meta") if len(self.tables) == 1 else None
@@ -130,10 +132,25 @@ class Result(object):
     def legend(self):
         return self.obj.get("_data") or []
 
+    def text_lines(self):
+        """提取所有可读文本行（_data 图例 + 单列文本表行，自动解码 AOS8.13 &#32;/&#39; HTML 实体）。"""
+        lines = [html.unescape(str(x)).strip() for x in self.legend if x is not None and html.unescape(str(x)).strip()]
+        for rows in self.tables.values():
+            if not isinstance(rows, list):
+                continue
+            for r in rows:
+                if isinstance(r, str) and r.strip():
+                    lines.append(html.unescape(r).strip())
+                elif isinstance(r, dict) and len(r) == 1:
+                    val = list(r.values())[0]
+                    if val not in (None, ""):
+                        lines.append(html.unescape(str(val)).strip())
+        return lines
+
     def kv(self):
         """合并所有 Parameter/Value 型表 -> {Parameter: Value}
 
-        AOS8 radio-stats 会返回多张 Parameter/Value 表(如 'RADIO Stats' +
+        AOS8 radio-stats / client-stats 会返回多张 Parameter/Value 表(如 'RADIO Stats' +
         'ANUL RADIO Stats'), 按名取会漏且跨版本表名不稳定 -> 统一合并。
         同名 Parameter 保留首次出现值。
         """
@@ -147,8 +164,9 @@ class Result(object):
                 p = r.get("Parameter")
                 if p is None or p == "":
                     continue
-                if p not in out:
-                    out[p] = r.get("Value")
+                ps = str(p).strip()
+                if ps not in out:
+                    out[ps] = r.get("Value")
         return out
 
     def rows(self, drop_null_key=None):
@@ -156,6 +174,8 @@ class Result(object):
         rows = self.table()
         out = []
         for r in rows:
+            if not isinstance(r, dict):
+                continue
             vals = [v for v in r.values() if v not in (None, "")]
             if not vals:
                 continue
@@ -187,6 +207,16 @@ class ArubaClient(object):
         self.cookie = None
         self.use_csrf = use_csrf
         self.audit_log = []
+        self._build_opener()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.logout()
+        return False
+
+    def _build_opener(self):
         ssl_ctx = _SSL_CTX_STRICT if self.verify_tls else _SSL_CTX
         self.opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
@@ -196,15 +226,17 @@ class ArubaClient(object):
 
     @property
     def base(self):
-        return "https://%s:%s" % (self.host, self.port)
+        h = "[%s]" % self.host if (":" in str(self.host) and not str(self.host).startswith("[")) else self.host
+        return "https://%s:%s" % (h, self.port)
 
     # -- 端口探测 -----------------------------------------------------------
     def _probe_port(self, port):
-        url = "https://%s:%s/" % (self.host, port)
+        h = "[%s]" % self.host if (":" in str(self.host) and not str(self.host).startswith("[")) else self.host
+        url = "https://%s:%s/" % (h, port)
         req = urllib.request.Request(url, method="GET",
-                                     headers={"User-Agent": "ap-airtime-audit/0.1"})
+                                     headers={"User-Agent": "aruba-6d-forensics/4.0"})
         try:
-            with self.opener.open(req, timeout=self.timeout) as r:
+            with self.opener.open(req, timeout=min(self.timeout, 10)) as r:
                 return True, r.headers.get("Location")
         except urllib.error.HTTPError as e:
             return True, e.headers.get("Location")
@@ -214,16 +246,15 @@ class ArubaClient(object):
     def detect_port(self):
         if self.port:
             return self.port, "explicit"
-        last = self.candidates[-1]
-        ok, loc = self._probe_port(last)
-        if ok and loc:
-            m = re.search(r":(\d+)/", loc)
-            if m and int(m.group(1)) != last:
-                self.port = int(m.group(1))
-                return self.port, "redirect-from-%s" % last
+        # 优先直探 4343 (AOS8 标准 REST 端口, 省去一次 443 Apache 探测 RTT)
         for p in self.candidates:
-            ok, _ = self._probe_port(p)
+            ok, loc = self._probe_port(p)
             if ok:
+                if loc:
+                    m = re.search(r":(\d+)/", loc)
+                    if m and int(m.group(1)) != p:
+                        self.port = int(m.group(1))
+                        return self.port, "redirect-from-%s" % p
                 self.port = p
                 return p, "probe"
         raise ArubaError("所有候选端口均不可达: %s" % (self.candidates,))
@@ -239,7 +270,7 @@ class ArubaClient(object):
         req = urllib.request.Request(url, data=body, method="POST", headers={
             "Content-Type": "application/x-www-form-urlencoded",
             "Accept": "application/json",
-            "User-Agent": "ap-airtime-audit/0.1",
+            "User-Agent": "aruba-6d-forensics/4.0",
         })
         try:
             with self.opener.open(req, timeout=self.timeout) as resp:
@@ -274,7 +305,7 @@ class ArubaClient(object):
         url = "%s/v1/configuration/showcommand?%s" % (
             self.base, urllib.parse.urlencode(params))
         headers = {"Cookie": self.cookie or "", "Accept": "application/json",
-                   "User-Agent": "ap-airtime-audit/0.1"}
+                   "User-Agent": "aruba-6d-forensics/4.0"}
         if with_csrf and self.csrf:
             headers["X-CSRF-Token"] = self.csrf
         req = urllib.request.Request(url, headers=headers, method="GET")
@@ -301,6 +332,18 @@ class ArubaClient(object):
             raise ArubaError(str(obj["Error"])[:400])
         return Result(command, b, obj, ms)
 
+    def _exec_with_csrf_policy(self, command):
+        if self.use_csrf is False:
+            return self._run_once(command, False)
+        try:
+            return self._run_once(command, True)
+        except ArubaAuthError:
+            if self.use_csrf is True or not self.csrf:
+                raise
+            r = self._run_once(command, False)
+            self.use_csrf = False
+            return r
+
     def record_skip(self, command, reason):
         self.audit_log.append({
             "ts": time.strftime("%H:%M:%S"), "host": self.host, "port": self.port,
@@ -321,16 +364,15 @@ class ArubaClient(object):
             raise ArubaError("尚未 login")
         t0 = time.time()
         try:
-            if self.use_csrf is False:
-                r = self._run_once(command, False)
-            else:
-                try:
-                    r = self._run_once(command, True)
-                except ArubaAuthError:
-                    if self.use_csrf is True or not self.csrf:
-                        raise
-                    r = self._run_once(command, False)
-                    self.use_csrf = False
+            try:
+                r = self._exec_with_csrf_policy(command)
+            except ArubaAuthError:
+                # 会话过期自动续期重试一次（长采样窗口抗抖动）
+                if not self.password:
+                    raise
+                self._build_opener()
+                self.login()
+                r = self._exec_with_csrf_policy(command)
             self.audit_log.append({
                 "ts": time.strftime("%H:%M:%S"), "host": self.host, "port": self.port,
                 "cmd": command, "status": "ok", "elapsed_ms": round(r.elapsed_ms, 1),
@@ -352,14 +394,77 @@ class ArubaClient(object):
             })
             raise
 
+    def clear_secret(self):
+        self.password = None
+
     def logout(self):
         try:
-            qs = urllib.parse.urlencode({"UIDARUBA": self.token or "",
-                                         "csrf_token": self.csrf or ""})
-            self.opener.open("%s/v1/api/logout?%s" % (self.base, qs),
-                             timeout=10).close()
+            if self.token and self.port:
+                qs = urllib.parse.urlencode({"UIDARUBA": self.token or "",
+                                             "csrf_token": self.csrf or ""})
+                self.opener.open("%s/v1/api/logout?%s" % (self.base, qs),
+                                 timeout=8).close()
         except Exception:
             pass
+        finally:
+            self.token = None
+            self.clear_secret()
+
+
+class ArubaSessionPool(object):
+    """多 AC (Cluster UAC + AAC) 会话复用池：避免同一控制器重复 login/logout 消耗管理会话配额。"""
+
+    def __init__(self, username, password, port=None, timeout=30, verify_tls=False):
+        self.username = username
+        self.password = password
+        self.port = port
+        self.timeout = timeout
+        self.verify_tls = bool(verify_tls)
+        self._clients = {}
+        self._errors = {}
+        self.audit_log = []
+
+    def get(self, host, stage=None):
+        if host in self._clients:
+            return self._clients[host]
+        if host in self._errors:
+            raise self._errors[host]
+        c = ArubaClient(host, self.username, self.password, port=self.port,
+                        timeout=self.timeout, verify_tls=self.verify_tls)
+        try:
+            c.detect_port()
+            c.login()
+        except Exception as e:
+            self._errors[host] = e
+            raise
+        self._clients[host] = c
+        return c
+
+    def flush_audit(self, host, stage):
+        c = self._clients.get(host)
+        if not c:
+            return
+        for rec in c.audit_log:
+            rec.setdefault("stage", stage)
+        self.audit_log.extend(c.audit_log)
+        c.audit_log = []
+
+    def close_all(self, default_stage="查询"):
+        for host, c in list(self._clients.items()):
+            for rec in c.audit_log:
+                rec.setdefault("stage", default_stage)
+            self.audit_log.extend(c.audit_log)
+            c.audit_log = []
+            c.logout()
+        self._clients.clear()
+        self.password = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close_all()
+        return False
 
 
 def save_raw(path, res, extra=None):
@@ -394,29 +499,31 @@ def main():
     c = ArubaClient(args.host, args.user, args.password, port=args.port,
                     timeout=args.timeout, use_csrf=use_csrf,
                     verify_tls=args.verify_tls)
-    port, how = c.detect_port()
-    print("[port] %s (%s)" % (port, how))
-    li = c.login()
-    print("[login] ok  CSRF=%s  SESSION=%s  %s" % (
-        "present" if li["X-CSRF-Token"] else "ABSENT",
-        "yes" if li["session_cookie"] else "no", li["status_str"]))
-    rc = 0
-    for i, cmd in enumerate(args.cmd):
-        try:
-            r = c.run(cmd)
-        except Exception as e:
-            print("[%02d] FAIL %-60s %s: %s" % (i, cmd, type(e).__name__, str(e)[:150]))
-            rc = 2
-            continue
-        fn = "%s/%s_%02d.json" % (args.outdir, args.tag, i)
-        save_raw(fn, r)
-        print("[%02d] ok   %-60s tables=%s -> %s" % (
-            i, cmd, {k: len(v) for k, v in r.tables.items()}, fn))
-        for k, v in r.tables.items():
-            for row in v[:args.head]:
-                print("       | %s" % json.dumps(row, ensure_ascii=False)[:180])
-    c.logout()
-    return rc
+    try:
+        port, how = c.detect_port()
+        print("[port] %s (%s)" % (port, how))
+        li = c.login()
+        print("[login] ok  CSRF=%s  SESSION=%s  %s" % (
+            "present" if li["X-CSRF-Token"] else "ABSENT",
+            "yes" if li["session_cookie"] else "no", li["status_str"]))
+        rc = 0
+        for i, cmd in enumerate(args.cmd):
+            try:
+                r = c.run(cmd)
+            except Exception as e:
+                print("[%02d] FAIL %-60s %s: %s" % (i, cmd, type(e).__name__, str(e)[:150]))
+                rc = 2
+                continue
+            fn = "%s/%s_%02d.json" % (args.outdir, args.tag, i)
+            save_raw(fn, r)
+            print("[%02d] ok   %-60s tables=%s -> %s" % (
+                i, cmd, {k: len(v) for k, v in r.tables.items()}, fn))
+            for _k, v in r.tables.items():
+                for row in v[:args.head]:
+                    print("       | %s" % json.dumps(row, ensure_ascii=False)[:180])
+        return rc
+    finally:
+        c.logout()
 
 
 if __name__ == "__main__":
