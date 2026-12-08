@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>空口归因</title>
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=3.1.0r3">
 </head>
 <body>
 <div id="app">
@@ -26,12 +26,33 @@
     </nav>
     <div class="side-foot">
       <span class="ro-badge">只读 · show-only</span>
-      <span class="ver">v3.0.0 · 6 维全栈定界</span>
+      <span class="ver">v3.1.0 (r3) · 6 维全栈定界</span>
     </div>
   </aside>
   <main id="main"></main>
 </div>
 <div id="toast"></div>
-<script src="app.js"></script>
+<script>
+window.__SHOW_ERR = function(title, detail) {
+  var m = document.getElementById("main");
+  if (m && !m.innerHTML.trim()) {
+    m.innerHTML = '<div class="wrap"><div class="card"><h2>' + title + '</h2><pre class="log">' +
+      String(detail) + '</pre></div></div>';
+  }
+};
+window.onerror = function(msg, src, line, col) {
+  window.__SHOW_ERR("前端脚本运行异常", msg + " (" + src + ":" + line + ":" + col + ")");
+};
+window.addEventListener("unhandledrejection", function(ev) {
+  window.__SHOW_ERR("前端异步异常", ev && ev.reason ? (ev.reason.stack || ev.reason) : "unknown");
+});
+setTimeout(function() {
+  var m = document.getElementById("main");
+  if (m && !m.innerHTML.trim()) {
+    window.__SHOW_ERR("界面未完成渲染", "URL: " + location.href + "\napp.js loaded: " + Boolean(window.__APP_LOADED));
+  }
+}, 800);
+</script>
+<script src="app.js?v=3.1.0r3" onerror="window.__SHOW_ERR('app.js 加载失败', '无法加载 app.js?v=3.1.0r3 @ ' + location.href)"></script>
 </body>
 </html>

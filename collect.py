@@ -15,11 +15,14 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from aruba_ro import ArubaClient, ArubaError, EmptyResponse  # noqa: E402
+from aruba_ro import (ArubaClient, ArubaError, EmptyResponse,  # noqa: E402
+                      validate_cli_arg)
 from locate import norm_mac  # noqa: E402
 
 CLIENT_TABLE_REQUIRED = ["MAC", "Tx_Pkts", "Rx_Pkts", "Tx_Rate", "Rx_Rate"]
@@ -107,6 +110,135 @@ def probe_clock(client):
     return {"host": client.host, "raw": raw_text[:200],
             "ac_epoch": ac_epoch, "local_epoch": local_ts,
             "clock_offset_s": offset, "parsed": ac_epoch is not None}
+
+
+def probe_version(client):
+    """采集 AC 型号与 ArubaOS 版本 (用于兼容性核对与报告溯源)。"""
+    try:
+        r = client.run("show version")
+    except ArubaError as e:
+        return {"host": client.host, "available": False, "error": str(e)[:160]}
+    lines = [str(x).strip() for x in (r.legend or []) if str(x).strip()]
+    for rows in r.tables.values():
+        for row in rows or []:
+            if isinstance(row, dict):
+                lines.append(" ".join(str(v) for v in row.values() if v))
+    txt = "\n".join(lines)
+    model, aos_ver = None, None
+    mm = re.search(r"MODEL:\s*([^\s,)]+)", txt, re.I)
+    if mm:
+        model = mm.group(1).strip()
+    vm = re.search(r"Version\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+[^\s,)]*)", txt, re.I)
+    if vm:
+        aos_ver = vm.group(1).strip()
+    return {"host": client.host, "available": True,
+            "ac_model": model, "aos_version": aos_ver,
+            "raw_head": lines[:5]}
+
+
+def _ping_once(target_ip, timeout_ms=1000):
+    """单次跨平台 ICMP Ping, 返回 RTT(ms) 或 None(超时/失败)。"""
+    if not target_ip or not IPV4_RE.match(str(target_ip)):
+        return None
+    if os.name == "nt":
+        cmd = ["ping", "-n", "1", "-w", str(int(timeout_ms)), str(target_ip)]
+        kw = {"creationflags": 0x08000000}
+    elif sys.platform == "darwin":
+        cmd = ["ping", "-c", "1", "-W", str(int(timeout_ms)), str(target_ip)]
+        kw = {}
+    else:
+        cmd = ["ping", "-c", "1", "-W", str(max(1, int(timeout_ms // 1000))), str(target_ip)]
+        kw = {}
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=(timeout_ms / 1000.0) + 1.5, **kw)
+    except Exception:
+        return None
+    if p.returncode != 0:
+        return None
+    out = p.stdout.decode("utf-8", "replace")
+    m = re.search(r"(?:time|时间)[=<]\s*([\d.]+)\s*ms", out, re.I)
+    if m:
+        try:
+            return round(float(m.group(1)), 2)
+        except ValueError:
+            return None
+    if re.search(r"(?:time|时间)<1\s*ms", out, re.I):
+        return 0.5
+    return None
+
+
+def _ping_stats(vals):
+    sent = len(vals)
+    ok = [v for v in vals if v is not None]
+    recv = len(ok)
+    loss_pct = round((sent - recv) / sent * 100.0, 1) if sent else None
+    if not ok:
+        return {"sent": sent, "recv": 0, "loss_pct": loss_pct,
+                "avg_ms": None, "p95_ms": None, "max_ms": None, "jitter_ms": None}
+    s = sorted(ok)
+    p95 = s[min(len(s) - 1, max(0, int(round((len(s) - 1) * 0.95))))]
+    diffs = [abs(ok[i] - ok[i - 1]) for i in range(1, len(ok))]
+    jitter = round(sum(diffs) / len(diffs), 2) if diffs else 0.0
+    return {"sent": sent, "recv": recv, "loss_pct": loss_pct,
+            "avg_ms": round(sum(ok) / len(ok), 2), "p95_ms": round(p95, 2),
+            "max_ms": round(max(ok), 2), "jitter_ms": jitter}
+
+
+class PingMonitor(object):
+    """采样窗口内后台双路 Ping 探针: AC(有线基线) vs 终端 IP(无线端到端延迟/抖动/丢包)。"""
+    def __init__(self, ac_host, victim_ip=None, interval=2.0):
+        self.ac_host = ac_host if (ac_host and IPV4_RE.match(str(ac_host))) else None
+        self.victim_ip = victim_ip if (victim_ip and IPV4_RE.match(str(victim_ip))) else None
+        self.interval = max(1.0, float(interval))
+        self._stop = threading.Event()
+        self._thread = None
+        self.samples = []
+
+    def start(self):
+        if not self.ac_host and not self.victim_ip:
+            return
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        while not self._stop.is_set():
+            t0 = time.time()
+            ac_ms = _ping_once(self.ac_host) if self.ac_host else None
+            cli_ms = _ping_once(self.victim_ip) if self.victim_ip else None
+            self.samples.append({
+                "ts": round(time.time(), 2),
+                "iso": time.strftime("%H:%M:%S"),
+                "ac_ms": ac_ms, "client_ms": cli_ms,
+            })
+            rem = max(0.2, self.interval - (time.time() - t0))
+            self._stop.wait(rem)
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+        return self.summary()
+
+    def summary(self):
+        if not self.samples:
+            return {"available": False, "ac_host": self.ac_host,
+                    "victim_ip": self.victim_ip, "samples": []}
+        ac_s = _ping_stats([x["ac_ms"] for x in self.samples]) if self.ac_host else None
+        cli_s = _ping_stats([x["client_ms"] for x in self.samples]) if self.victim_ip else None
+        icmp_blocked = bool(cli_s and cli_s["sent"] >= 3 and cli_s["recv"] == 0)
+        delta_avg, delta_p95 = None, None
+        if cli_s and cli_s["avg_ms"] is not None:
+            base_avg = (ac_s["avg_ms"] if (ac_s and ac_s["avg_ms"] is not None) else 0.0)
+            base_p95 = (ac_s["p95_ms"] if (ac_s and ac_s["p95_ms"] is not None) else 0.0)
+            delta_avg = round(max(0.0, cli_s["avg_ms"] - base_avg), 2)
+            delta_p95 = round(max(0.0, cli_s["p95_ms"] - base_p95), 2)
+        return {
+            "available": True, "ac_host": self.ac_host, "victim_ip": self.victim_ip,
+            "ac": ac_s, "client": cli_s, "icmp_blocked": icmp_blocked,
+            "wifi_delta_avg_ms": delta_avg, "wifi_delta_p95_ms": delta_p95,
+            "samples": self.samples[-120:],
+        }
 
 
 def probe_auth_tracebuf(client, mac):
@@ -206,16 +338,17 @@ def probe_datapath_sessions(client, ip):
 
     deny_rows, nosyn_rows = [], []
     for x in rows:
-        flags = str(x.get("Flags") or x.get("flags") or "")
+        flags = str(x.get("Flags") or x.get("flags") or "").strip()
+        flag_set = set(flags)
         compact = {
             "src": x.get("Source IP"), "dst": x.get("Destination IP"),
             "prot": x.get("Prot") or x.get("Proto"),
             "sport": x.get("SPort"), "dport": x.get("DPort"),
             "pkts": x.get("Pkts"), "bytes": x.get("Bytes"), "flags": flags,
         }
-        if "D" in flags:
+        if "D" in flag_set:
             deny_rows.append(compact)
-        if "Y" in flags:
+        if "Y" in flag_set:
             nosyn_rows.append(compact)
     out = {
         "host": client.host, "ip": ip, "cmd": used_cmd, "available": True,
@@ -251,7 +384,8 @@ def probe_aaa_profile(client, profile_name):
     if not profile_name:
         return {"available": False, "uses_external_radius": None, "server_groups": []}
     try:
-        r = client.run("show aaa profile %s" % profile_name)
+        safe_prof = validate_cli_arg(profile_name, "AAA Profile")
+        r = client.run("show aaa profile %s" % safe_prof)
     except EmptyResponse:
         return {"host": client.host, "profile": profile_name, "available": False,
                 "uses_external_radius": None, "server_groups": []}
@@ -342,7 +476,8 @@ def probe_cluster_health(client, client_vlan=None):
 def probe_ap_kickout_logs(client, ap, mac=None):
     """抓取 AP 侧客户端踢出日志 (ClientMatch / 弱信号 / 异常踢出)。"""
     try:
-        r = client.run("show ap debug client-kickout-logs ap-name %s" % ap)
+        safe_ap = validate_cli_arg(ap, "AP名称")
+        r = client.run("show ap debug client-kickout-logs ap-name %s" % safe_ap)
     except EmptyResponse:
         return {"host": client.host, "available": False, "rows": [], "note": "0 字节响应"}
     except ArubaError as e:
@@ -368,7 +503,8 @@ RADAR_BANNER_RE = re.compile(
 def probe_ap_radar_logs(client, ap):
     """抓取 AP 侧 DFS 雷达避让日志（过滤空标题行，避免误报）。"""
     try:
-        r = client.run("show ap debug radar-logs ap-name %s" % ap)
+        safe_ap = validate_cli_arg(ap, "AP名称")
+        r = client.run("show ap debug radar-logs ap-name %s" % safe_ap)
     except EmptyResponse:
         return {"host": client.host, "available": False, "rows": [], "note": "0 字节响应"}
     except ArubaError as e:
@@ -383,7 +519,8 @@ def probe_ap_radar_logs(client, ap):
 def probe_ap_assoc_failures(client, ap, mac=None):
     """抓取 AP 侧 802.11 关联失败原因表。"""
     try:
-        r = client.run("show ap remote debug association-failure ap-name %s" % ap)
+        safe_ap = validate_cli_arg(ap, "AP名称")
+        r = client.run("show ap remote debug association-failure ap-name %s" % safe_ap)
     except EmptyResponse:
         return {"host": client.host, "available": False, "rows": [], "note": "0 字节响应"}
     except ArubaError as e:
@@ -399,7 +536,8 @@ def probe_ap_gre_and_system(client, ap):
     """抓取 AP GRE 隧道丢包/心跳统计与系统状态（CPU 负载/内存占用/有线口协商速率）。"""
     out = {"host": client.host, "gre": {"available": False}, "system": {"available": False}}
     try:
-        r = client.run("show ap debug gre-tun-stats ap-name %s" % ap)
+        safe_ap = validate_cli_arg(ap, "AP名称")
+        r = client.run("show ap debug gre-tun-stats ap-name %s" % safe_ap)
         kv = r.kv()
         rows = _all_rows(r)
         drops = {}
@@ -475,7 +613,8 @@ def probe_blacklist(client, mac=None):
 
 def probe_ap_counters(client, ap):
     try:
-        r = client.run("show ap debug counters ap-name %s" % ap)
+        safe_ap = validate_cli_arg(ap, "AP名称")
+        r = client.run("show ap debug counters ap-name %s" % safe_ap)
     except EmptyResponse:
         return {"host": client.host, "available": False,
                 "note": "0 字节响应(当前 AOS/权限可能不支持)"}
@@ -522,7 +661,8 @@ def probe_role_rights(client, role):
     if not role:
         return {"available": False, "note": "未获取到终端 Role"}
     try:
-        r = client.run("show rights %s" % role)
+        safe_role = validate_cli_arg(role, "Role")
+        r = client.run("show rights %s" % safe_role)
     except EmptyResponse:
         return {"host": client.host, "role": role, "available": False,
                 "note": "0 字节响应(无权限或命令不支持)"}
@@ -614,13 +754,15 @@ def parse_monitor_row(x):
 # 采集器
 # ---------------------------------------------------------------------------
 class Collector(object):
-    def __init__(self, host, user, password, port=None, timeout=40,
-                 logger=None):
-        self.c = ArubaClient(host, user, password, port=port, timeout=timeout)
+    def __init__(self, host, user, password, port=None, timeout=30,
+                 logger=None, verify_tls=False):
+        self.c = ArubaClient(host, user, password, port=port, timeout=timeout,
+                             verify_tls=verify_tls)
         self.c.detect_port()
         self.c.login()
         self.host = host
         self.port = self.c.port
+        self.verify_tls = bool(verify_tls)
         self.ap_info = None
         self._log = logger or log
 
@@ -630,7 +772,8 @@ class Collector(object):
         return [parse_active_ap(x) for x in rows]
 
     def bss_table(self, ap):
-        r = self.c.run("show ap bss-table ap-name %s" % ap)
+        safe_ap = validate_cli_arg(ap, "AP名称")
+        r = self.c.run("show ap bss-table ap-name %s" % safe_ap)
         rows = r.table("Aruba AP BSS Table")
         out = {}
         for x in rows:
@@ -651,7 +794,8 @@ class Collector(object):
         return out
 
     def client_table(self, ap):
-        r = self.c.run("show ap debug client-table ap-name %s" % ap)
+        safe_ap = validate_cli_arg(ap, "AP名称")
+        r = self.c.run("show ap debug client-table ap-name %s" % safe_ap)
         rows = r.rows(drop_null_key="MAC")
         if not rows:
             return {"rows": [], "n_assoc": 0, "legend": r.legend,
@@ -690,7 +834,8 @@ class Collector(object):
                 "elapsed_ms": r.elapsed_ms}
 
     def monitor_ap_list(self, ap):
-        r = self.c.run("show ap monitor ap-list ap-name %s" % ap)
+        safe_ap = validate_cli_arg(ap, "AP名称")
+        r = self.c.run("show ap monitor ap-list ap-name %s" % safe_ap)
         rows = [x for x in r.table("Monitored AP Table")
                 if (x.get("bssid") or "").strip()]
         if not rows:
@@ -700,12 +845,13 @@ class Collector(object):
 
     def client_evidence(self, ap, mac, user_host=None, with_user_auth=True, audit_out=None):
         """终端侧全量只读证据: user mac / user log / datapath session / trail-info / auth-tracebuf / mgmt-frames。"""
+        safe_ap = validate_cli_arg(ap, "AP名称")
         ev = {"mac": mac, "ts": time.time(),
               "iso": time.strftime("%Y-%m-%d %H:%M:%S"), "commands": {}}
         uc = self.c
         if user_host and user_host != self.host:
             uc = ArubaClient(user_host, self.c.username, self.c.password,
-                             timeout=self.c.timeout)
+                             timeout=self.c.timeout, verify_tls=self.verify_tls)
             uc.detect_port()
             uc.login()
         try:
@@ -764,7 +910,8 @@ class Collector(object):
         return ev
 
     def radio_stats(self, ap, radio):
-        cmd = "show ap debug radio-stats ap-name %s radio %s advanced" % (ap, radio)
+        safe_ap = validate_cli_arg(ap, "AP名称")
+        cmd = "show ap debug radio-stats ap-name %s radio %d advanced" % (safe_ap, int(radio))
         r = self.c.run(cmd)
         kv = r.kv()
         miss = [c for c in RADIO_STATS_REQUIRED if c not in kv]
@@ -854,7 +1001,8 @@ class Collector(object):
 # CLI / App 可调用入口
 # ---------------------------------------------------------------------------
 def cmd_aps(a):
-    col = Collector(a.host, a.user, a.password, port=a.port, timeout=a.timeout)
+    col = Collector(a.host, a.user, a.password, port=a.port, timeout=a.timeout,
+                    verify_tls=getattr(a, "verify_tls", False))
     log("port=%s" % col.port)
     aps = col.aps()
     print("\n%-24s %-10s %-16s %-8s %s" % ("NAME", "TYPE", "IP", "GROUP", "RADIOS"))
@@ -875,7 +1023,8 @@ def cmd_aps(a):
 
 
 def cmd_probe(a):
-    col = Collector(a.host, a.user, a.password, port=a.port, timeout=a.timeout)
+    col = Collector(a.host, a.user, a.password, port=a.port, timeout=a.timeout,
+                    verify_tls=getattr(a, "verify_tls", False))
     log("port=%s" % col.port)
     aps = {x["name"]: x for x in col.aps()}
     if a.ap not in aps:
@@ -988,7 +1137,7 @@ def summarize_command_audit(audit_list):
 def cmd_collect(a, logger=None, cancel_event=None, events_fn=None, extra_meta=None):
     _log = logger or log
     col = Collector(a.host, a.user, a.password, port=a.port, timeout=a.timeout,
-                    logger=_log)
+                    logger=_log, verify_tls=getattr(a, "verify_tls", False))
     _log("port=%s" % col.port)
     aps = {x["name"]: x for x in col.aps()}
     if a.ap not in aps:
@@ -1041,6 +1190,11 @@ def cmd_collect(a, logger=None, cancel_event=None, events_fn=None, extra_meta=No
             _log("WARN 终端证据(start)失败: %s" % str(e)[:150])
 
     meta["ac_clock"] = probe_clock(col.c)
+    meta["ac_version"] = probe_version(col.c)
+    if meta["ac_version"].get("aos_version"):
+        _log("AC 环境: %s / AOS %s" % (
+            meta["ac_version"].get("ac_model") or "Aruba AC",
+            meta["ac_version"].get("aos_version")))
     meta["cluster_health"] = probe_cluster_health(col.c, client_vlan=ctx.get("vlan"))
 
     if vmac:
@@ -1089,48 +1243,72 @@ def cmd_collect(a, logger=None, cancel_event=None, events_fn=None, extra_meta=No
         meta["monitor_ap_list"] = {"error": str(e)[:200]}
         _log("WARN monitor ap-list 失败: %s" % str(e)[:150])
 
+    ping_mon = None
+    if not getattr(a, "no_ping", False):
+        ping_mon = PingMonitor(ac_host=a.host, victim_ip=ctx.get("ip"), interval=2.0)
+        ping_mon.start()
+        _log("双路延迟探针已启动: AC=%s%s" % (
+            a.host, (", 终端=%s" % ctx["ip"]) if ctx.get("ip") else " (仅测有线基线)"))
+
     fn = os.path.join(a.outdir, "collect_%s.json" % a.tag)
     snaps = []
     prev_ct = None
     cancelled = False
-    for i in range(a.rounds):
-        if cancel_event and cancel_event.is_set():
-            cancelled = True
-            _log("收到中止信号，停止后续采样(已采 %d 轮)" % len(snaps))
-            break
-        t0 = time.time()
-        try:
-            s = col.round(a.ap, radios, with_station=not a.no_station, bss=bss,
-                          victim_mac=vmac, max_stations=max_stations, prev_ct=prev_ct)
-        except Exception as e:
-            _log("round %d FAIL %s: %s" % (i, type(e).__name__, str(e)[:200]))
-            if a.strict:
-                col.c.logout()
-                return 3
-            time.sleep(max(0, a.interval - (time.time() - t0)))
-            continue
-        s["round"] = i
-        prev_ct = s["client_table"]
-        snaps.append(s)
-        n = len(s["client_table"]["rows"])
-        _log("round %d/%d  clients=%d  %.1fs" % (i + 1, a.rounds, n, s["elapsed_s"]))
-        if events_fn:
-            meta["events"] = list(events_fn())
-        with open(fn, "w", encoding="utf-8") as f:
-            json.dump({"meta": meta, "snaps": snaps}, f, ensure_ascii=False, indent=1)
-        if i < a.rounds - 1:
-            rem = max(0.0, a.interval - (time.time() - t0))
-            if cancel_event:
-                if cancel_event.wait(rem):
-                    cancelled = True
-                    _log("收到中止信号，停止后续采样(已采 %d 轮)" % len(snaps))
-                    break
-            else:
-                time.sleep(rem)
+    try:
+        for i in range(a.rounds):
+            if cancel_event and cancel_event.is_set():
+                cancelled = True
+                _log("收到中止信号，停止后续采样(已采 %d 轮)" % len(snaps))
+                break
+            t0 = time.time()
+            try:
+                s = col.round(a.ap, radios, with_station=not a.no_station, bss=bss,
+                              victim_mac=vmac, max_stations=max_stations, prev_ct=prev_ct)
+            except Exception as e:
+                _log("round %d FAIL %s: %s" % (i, type(e).__name__, str(e)[:200]))
+                if a.strict:
+                    col.c.logout()
+                    return 3
+                time.sleep(max(0, a.interval - (time.time() - t0)))
+                continue
+            s["round"] = i
+            prev_ct = s["client_table"]
+            snaps.append(s)
+            n = len(s["client_table"]["rows"])
+            _log("round %d/%d  clients=%d  %.1fs" % (i + 1, a.rounds, n, s["elapsed_s"]))
+            if events_fn:
+                meta["events"] = list(events_fn())
+            with open(fn, "w", encoding="utf-8") as f:
+                json.dump({"meta": meta, "snaps": snaps}, f, ensure_ascii=False, indent=1)
+            if i < a.rounds - 1:
+                rem = max(0.0, a.interval - (time.time() - t0))
+                if cancel_event:
+                    if cancel_event.wait(rem):
+                        cancelled = True
+                        _log("收到中止信号，停止后续采样(已采 %d 轮)" % len(snaps))
+                        break
+                else:
+                    time.sleep(rem)
+    finally:
+        if ping_mon is not None:
+            meta["ping_probe"] = ping_mon.stop()
+            pp = meta["ping_probe"]
+            if pp.get("available"):
+                cs = pp.get("client") or {}
+                acs = pp.get("ac") or {}
+                if pp.get("icmp_blocked"):
+                    _log("双路延迟探针完成: AC均值=%sms | 终端 %s 禁 Ping(ICMP 无响应)" % (
+                        acs.get("avg_ms"), pp.get("victim_ip")))
+                elif cs.get("sent"):
+                    _log("双路延迟探针完成: AC均值=%sms(丢包%s%%) | 终端均值=%sms P95=%sms 抖动=%sms 丢包=%s%% (无线附加P95=%sms)" % (
+                        acs.get("avg_ms"), acs.get("loss_pct"),
+                        cs.get("avg_ms"), cs.get("p95_ms"), cs.get("jitter_ms"),
+                        cs.get("loss_pct"), pp.get("wifi_delta_p95_ms")))
 
     meta["cancelled"] = cancelled
     if events_fn:
         meta["events"] = list(events_fn())
+    meta["ap_gre_system_end"] = probe_ap_gre_and_system(col.c, a.ap)
     if vmac:
         try:
             meta["client_evidence_end"] = col.client_evidence(
@@ -1157,7 +1335,8 @@ def main():
     ap.add_argument("--user", required=True)
     ap.add_argument("--password", required=True)
     ap.add_argument("--port", type=int, default=None)
-    ap.add_argument("--timeout", type=float, default=40.0)
+    ap.add_argument("--timeout", type=float, default=30.0)
+    ap.add_argument("--verify-tls", action="store_true", default=False)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("aps", help="枚举 AP 与 radio")
@@ -1181,6 +1360,7 @@ def main():
     p.add_argument("--tag", default="run")
     p.add_argument("--outdir", required=True)
     p.add_argument("--no-station", action="store_true")
+    p.add_argument("--no-ping", action="store_true")
     p.add_argument("--max-stations", type=int, default=0)
     p.add_argument("--strict", action="store_true")
     p.add_argument("--victim-mac", default="")

@@ -1,10 +1,10 @@
-# Aruba 无线全栈 6 维取证工具链（user-wireless-analyzer v3.0.0）
+# Aruba 无线全栈 6 维取证工具链（user-wireless-analyzer v3.1.0）
 
-面向 Aruba AOS8 控制器（无需 MM 地址）的**纯只读**无线故障取证与 **6 维全栈实证定界**工具链（CLI + macOS 原生桌面 App）。对齐 HPE ArubaOS 8 官方 CLI 排障手册与一线实战体系，聚焦回答：
+面向 Aruba AOS 8.x 控制器（无需 MM 地址）的**纯只读**无线故障取证与 **6 维全栈实证定界**工具链（CLI + macOS / Windows 10 桌面 App）。对齐 HPE ArubaOS 8 官方 CLI 排障手册与一线实战体系，聚焦回答：
 
-> 某终端在 Aruba 无线环境中出现**游戏卡顿、高延迟抖动、掉线或无法连接**，问题究竟出在 **1. 接入与认证（含 L2/L3 DHCP 实锤、AAA、Kickout）、2. 终端射频与功率对称（MCS 0–11 降速、AP EIRP >21 dBm）、3. 空口微突发与干扰（100ms 微突发、DFS 雷达、2.4G/5G 同频）、4. AP 硬件与隧道（GRE 丢包、有线口降速）、5. Cluster 与策略防火墙（ACL D 拦截、VLAN 探针、Role 限速），还是 6. 上游网络（No-SYN Y 铁证）**？
+> 某终端在 Aruba 无线环境中出现**游戏卡顿、高延迟抖动、掉线或无法连接**，问题究竟出在 **1. 接入与认证（L2/L3 分离、AAA、Kickout）、2. 终端射频与端到端延迟（双路 Ping RTT/抖动/丢包、MCS 窗口降速、上下行重传）、3. 空口微突发与干扰（Channel Busy 均值/P95、100ms 微突发、DFS 雷达、2.4G/5G 同频）、4. AP 硬件与隧道（GRE 窗口增量、有线口协商）、5. Cluster 与策略防火墙（ACL D 持续拦截、VLAN 探针、Role 限速），还是 6. 上游网络（No-SYN Y 持续会话 + 有线基线）**？
 
-**只做诊断举证，零配置下发，绝不执行 `write memory`。** 全部命令为 `show` 类只读。
+**代码级强制只读 `^show\s+` 白名单，零配置下发，绝不执行 `write memory`。**
 
 ## 目录结构
 
@@ -25,13 +25,13 @@ Python 依赖：**仅标准库**（`report.py` 的 Excel 需 `openpyxl`）。
 桌面端采用**单一入口、一键全量取证**（无模式三选一、无中间确认停顿），配色参照新版 HPE Aruba Networking Central 浅色风格：
 
 1. 启动已构建的 App：`open app/build/空口归因.app`（或本地浏览器调试：`/usr/local/bin/python3 app/server.py --port 8765`）。
-   Windows：解压 `空口归因-3.0.0-Win10-x64.zip` 后双击根目录 `空口归因.exe`（单文件 GUI 启动器，无条件依赖）。
+   Windows：解压 `空口归因-3.1.0-Win10-x64.zip` 后双击根目录 `空口归因.exe`（或 `启动空口归因.vbs`）。
 2. 填写「故障终端 MAC」和/或「指定 AP 名称」、AC IP（支持多台 cluster）、只读账号密码，点击**「开始一键 6 维取证」**：
-   - **MAC 在线（含 `L2_ONLY_NO_IP`）**：自动定位 UAC/AAC → 直接多轮采集全栈 6 维证据 → 输出 6 维健康矩阵与 6 Tab 报告。
+   - **MAC 在线（含 `L2_ONLY_NO_IP`）**：自动定位 UAC/AAC → 同步启动后台双路 Ping（AC 有线基线 vs 终端无线）→ 多轮采集 6 维证据 → 输出 6 维健康矩阵与 6 Tab 报告。
    - **MAC 离线**：自动跨 AC 拉取 `trail-info` / `user-log` / 降级 `auth-tracebuf` / 黑名单 / AAA / Cluster 健康；若 24h 内有历史关联 AP（或用户填了 AP 名），自动补采该 AP 空口基线并合并出报告。
    - **仅填 AP 名**：直接执行该 AP 全量空口与硬件/隧道体检。
-3. 采集中可随时点击**「★ 标记此刻游戏卡顿」**打点对齐时间轴，或点击**「中止采集」**用已采轮次出报告。
-4. 重新打包分发镜像：`bash app/build.sh` → 输出 `app/build/空口归因.app` 与 `app/build/空口归因-3.0.0.dmg`。
+3. 采集中可随时点击**「★ 标记此刻游戏卡顿」**打点对齐微突发与 Ping RTT 时间轴，或点击**「中止采集」**用已采轮次出报告。
+4. 重新打包分发镜像：`bash app/build.sh`（macOS）与 `bash app/build_win10.sh`（Windows 10/11 x64）。
 
 ## CLI 快速开始
 
@@ -53,12 +53,19 @@ $PY report.py --analysis out/analysis_case1.json \
     --xlsx out/报告.xlsx --html out/报告.html
 ```
 
-## v3.0.0 核心升级亮点
+## v3.1.0 专家级加固与射频物理升级
 
-1. **L2/L3 双表精准定界**：同时核查 `show station-table`（L2）与 `show user-table`（L3），终端已关联但无 L3 表项直接定性 `L2_ONLY_NO_IP`（DHCP 实锤），不再误判离线。
-2. **Datapath 会话 `D`/`Y` 铁证定界**：抓取 `show datapath session table <Client_IP>`，`D` 标志直接实锤 AC 防火墙/Role ACL 拦截，`Y`（No-SYN）标志直接实锤上游网络/防火墙/游戏服务器无回包，将“无线正常”从推测升级为铁证。
-3. **MCS 0–11 速率降速画像 + AP EIRP >21 dBm 功率非对称检验**：直接挖掘 `client-stats advanced` 的 MCS 0–11 帧计数识别干扰/遮挡降速，同时标注 AP 高功率引起的终端粘滞与上行不对称风险。
-4. **AP 硬件隧道 + Cluster + AAA 全栈只读探测**：新增 GRE 隧道丢包、AP 有线口降速、Cluster L2/L3 状态与 VLAN 探针失败、AAA Out-of-Service、AP Kickout/Assoc-Failure/DFS 雷达日志，全部 Opportunistic 容错降级，绝不阻塞主流程。
+1. **三级证据体系（强证据 / 疑似异常 / 已排除 / 证据缺失）**：收紧单点推测——`L2_ONLY_NO_IP`、单次快照 Datapath `D`/`Y`、单次 Deauth/漫游均降级为「疑似异常」并附复核指引；仅多证据交叉或首末快照持续命中时升格为「强证据」。
+2. **双路 Ping 端到端延迟/抖动/丢包实测**：采样期间后台每 2s 并发探测 `AC IP`（有线基线）与 `终端 IP`（无线端到端），计算 `无线附加 P95 延迟 / 抖动 / 丢包` 并自动识别禁 Ping（ICMP 无响应），同时将延迟尖峰对齐至玩家卡顿打点时间轴。
+3. **射频物理与空口数学纠偏**：移除独立 `EIRP > 21 dBm` 与 `2.4GHz 关联` 误报；严禁累计 MCS 分布触发告警（仅基于窗口增量且样本 ≥50 帧）；废弃 `Channel Busy - 本AP空口` 异量纲减法，改为并列呈现 `Busy 均值/P95/最大`、`100ms 微突发` 与 `本 AP 数据空口%` 做方向性归因；GRE 隧道改为首末窗口增量对比。
+4. **代码级安全边界与版本溯源**：`ArubaClient.run()` 强制执行 `^show\s+` 白名单与参数注入校验；新增可选严格 TLS 校验开关（`--verify-tls`）；任务 `finally` 强制清零内存密码；报告首页自动采集并展示 `show version`（AC 型号 / AOS 版本）与命令成功率。
+
+## 支持版本矩阵
+
+| 平台 / 版本 | 支持状态 | 说明 |
+| :--- | :--- | :--- |
+| **ArubaOS 8.x（MD / Standalone AC）** | 已实测支持 | 已在 Aruba7008 / AOS 8.10.0.16 LSR 全量验证，兼容主流 8.6–8.12 |
+| **Aruba Instant (IAP) / AOS 10 / Central** | 暂不支持 | REST 端点与 `show` 表结构不同，暂未适配 |
 
 详细命令清单、环境铁律与故障排查见 `使用手册.md` 与 `app/安装说明.md`。
 
@@ -75,11 +82,14 @@ $PY report.py --analysis out/analysis_case1.json \
 # 依赖：Xcode Command Line Tools（swiftc / lipo / iconutil）、hdiutil
 bash app/build.sh
 #   → app/build/空口归因.app
-#   → app/build/空口归因-3.0.0.dmg
+#   → app/build/空口归因-3.1.0.dmg
 
 # Windows 10/11 x64 零依赖绿色包，产出 ZIP（内含官方嵌入式 Python 3.12 + openpyxl）
 bash app/build_win10.sh
-#   → app/build/空口归因-3.0.0-Win10-x64.zip
+#   → app/build/空口归因-3.1.0-Win10-x64.zip
+
+# 运行全栈回归测试
+python3 tests/test_regression.py
 #   可选：若 PATH 中存在 mingw-w64 或 llvm-mingw（x86_64-w64-mingw32-clang/gcc），
 #         脚本会自动额外编译单文件 GUI 启动器「空口归因.exe」（无控制台、不依赖 VBS）。
 #         未安装时自动跳过，仅保留 VBS/BAT 启动器，不影响功能。

@@ -1,4 +1,5 @@
 "use strict";
+window.__APP_LOADED = true;
 const TOKEN = new URLSearchParams(location.search).get("token") || "";
 const $ = (s, r = document) => r.querySelector(s);
 const main = $("#main");
@@ -9,12 +10,12 @@ const PHASE_TXT = {
   done: "已完成", failed: "失败", not_found: "未定位", interrupted: "已中断",
 };
 const LAYER_TXT = {
-  ACCESS: "1. 接入与认证", CLIENT_RF: "2. 终端射频与功率", AIRTIME: "3. 空口与微突发",
+  ACCESS: "1. 接入与认证", CLIENT_RF: "2. 终端射频与延迟", AIRTIME: "3. 空口与微突发",
   AP_TUNNEL: "4. AP 硬件与隧道", POLICY_UPSTREAM: "5. Cluster 与策略",
   UPSTREAM: "6. 上游网络定界", CLEAN: "无线 6 维正常", INSUFFICIENT_DATA: "证据不足",
 };
 const STATUS_SYM = {
-  ISSUE: "◆ 实锤", WARN: "▲ 告警", OK: "● 已排除", UNKNOWN: "○ 证据缺失",
+  ISSUE: "◆ 强证据", WARN: "▲ 疑似异常", OK: "● 已排除", UNKNOWN: "○ 证据缺失",
 };
 
 function esc(s) {
@@ -83,27 +84,29 @@ function renderNew() {
           <button class="pw-toggle" id="pw-toggle" type="button">显示</button></div></div>
       </div>
       <div class="scope-pills">
-        <span class="scope-pill"><b>维1</b> L2/L3 DHCP · AAA · Kickout · Deauth</span>
-        <span class="scope-pill"><b>维2</b> MCS 0–11 降速 · EIRP 功率对称 · 重传</span>
+        <span class="scope-pill"><b>维1</b> L2/L3 分离 · AAA · Kickout · Deauth</span>
+        <span class="scope-pill"><b>维2</b> 双路 Ping 延迟/抖动/丢包 · MCS · 重传</span>
         <span class="scope-pill"><b>维3</b> 100ms 微突发 · DFS 雷达 · 2.4G/5G 邻居</span>
-        <span class="scope-pill"><b>维4</b> AP GRE 隧道 · 有线口协商</span>
+        <span class="scope-pill"><b>维4</b> AP GRE 窗口增量 · 有线口协商</span>
         <span class="scope-pill"><b>维5</b> Cluster VLAN 探针 · Role 限速 · ACL D</span>
-        <span class="scope-pill"><b>维6</b> Datapath Session Y 上游定界</span>
+        <span class="scope-pill"><b>维6</b> Datapath Session Y · 有线基线定界</span>
       </div>
-      <div class="note">密码仅驻留本次任务内存，任务结束立即清空，<b>绝不写入磁盘</b>。零配置下发、不执行 write memory。</div>
+      <div class="note">密码仅驻留本次任务内存，任务结束立即清空，<b>绝不写入磁盘</b>。代码级强制只读 show 白名单，零配置下发、不执行 write memory。</div>
     </div>
     <div class="card">
-      <h2><span class="n">2</span>采样参数</h2>
+      <h2><span class="n">2</span>采样参数与安全选项</h2>
       <div class="row">
         <div class="field"><label>采样轮数</label>
           <input type="number" id="f-rounds" value="12" min="2" max="30">
           <div class="hint">2–30 轮，默认 12 轮。</div></div>
         <div class="field"><label>采样间隔（秒）</label>
           <input type="number" id="f-interval" value="6" min="4" max="60" step="1">
-          <div class="hint">4–60 秒，默认 6 秒（兼顾微突发捕捉与 AC 负载）。</div></div>
+          <div class="hint">4–60 秒，默认 6 秒（同步后台双路 Ping 测 RTT/抖动/丢包）。</div></div>
       </div>
       <label class="chk"><input type="checkbox" id="f-autofocus" checked>
-        高密 AP 自动保护（当目标 AP 关联终端 &gt; 25 台时，自动聚焦采集受害者 + Top 15 活跃终端，避免压垮 AC）</label>
+        高密 AP 自动保护（当目标 AP 关联终端 &gt; 25 台时，强制保留受害者并聚焦 Top 15 活跃终端，避免压垮 AC）</label>
+      <label class="chk" style="margin-top:6px"><input type="checkbox" id="f-verify-tls">
+        严格校验 AC HTTPS 证书（仅当 AC 已部署受信任 CA 证书时开启；默认关闭以兼容内网自签名证书）</label>
       <div class="hint" id="est" style="margin-top:8px"></div>
     </div>
     <div class="actions">
@@ -128,6 +131,7 @@ async function doStart() {
   const hosts = $("#f-hosts").value, user = $("#f-user").value, password = $("#f-pass").value;
   const rounds = +$("#f-rounds").value, interval = +$("#f-interval").value;
   const auto_focus = $("#f-autofocus").checked;
+  const verify_tls = $("#f-verify-tls").checked;
   if (!mac.trim() && !ap_name.trim())
     return toast("请至少填写「故障终端 MAC」或「指定 AP 名称」之一", true);
   if (!hosts.trim() || !user.trim() || !password)
@@ -137,7 +141,7 @@ async function doStart() {
   try {
     const d = await api("/api/start", {
       method: "POST",
-      body: JSON.stringify({ mac, ap_name, hosts, user, password, rounds, interval, auto_focus })
+      body: JSON.stringify({ mac, ap_name, hosts, user, password, rounds, interval, auto_focus, verify_tls })
     });
     go("task", d.id);
   } catch (e) {
@@ -359,18 +363,35 @@ function viewDone(d) {
   </div><div id="tab-body">${renderTabBody(a, curTab)}</div>`;
 
   const ctx = a.client_context || {};
+  const env = a.env_info || {};
+  const pp = a.ping_summary || {};
   const csum = a.command_summary || [];
-  const ctxPills = (ctx.essid || ctx.aaa_profile || ctx.vlan || ctx.ip) ? `<div class="scope-pills" style="margin-top:10px">
+  const ctxPills = (ctx.essid || ctx.aaa_profile || ctx.vlan || ctx.ip || env.aos_version || env.command_success_rate_pct != null) ? `<div class="scope-pills" style="margin-top:10px">
+      ${env.ac_model || env.aos_version ? `<span class="scope-pill">AC：<b>${esc(env.ac_model || "Aruba")} / AOS ${esc(env.aos_version || "—")}</b></span>` : ""}
+      ${env.command_success_rate_pct != null ? `<span class="scope-pill">命令成功率：<b>${esc(env.command_success_rate_pct)}%</b></span>` : ""}
       ${ctx.essid ? `<span class="scope-pill">SSID：<b>${esc(ctx.essid)}</b></span>` : ""}
-      <span class="scope-pill">认证：<b>${esc(ctx.auth_type || "Open/未指定")}</b></span>
+      ${ctx.essid || ctx.auth_type ? `<span class="scope-pill">认证：<b>${esc(ctx.auth_type || "Open/未指定")}</b></span>` : ""}
       ${ctx.aaa_profile ? `<span class="scope-pill">AAA Profile：<b>${esc(ctx.aaa_profile)}</b></span>` : ""}
       ${ctx.vlan ? `<span class="scope-pill">VLAN：<b>${esc(ctx.vlan)}</b></span>` : ""}
       ${ctx.band ? `<span class="scope-pill">频段：<b>${esc(ctx.band)}</b></span>` : ""}
       ${ctx.ip ? `<span class="scope-pill">IP：<b>${esc(ctx.ip)}</b></span>` : ""}
     </div>` : "";
+  let pingCard = "";
+  if (pp.available) {
+    const acs = pp.ac || {}, cs = pp.client || {};
+    if (pp.icmp_blocked) {
+      pingCard = `<div class="card"><h2>双路延迟实测（ICMP Ping）</h2><div class="mut">有线至 AC(${esc(pp.ac_host)}) 均值 <b>${esc(acs.avg_ms)}ms</b> / P95 ${esc(acs.p95_ms)}ms / 丢包 ${esc(acs.loss_pct)}% · 终端 ${esc(pp.victim_ip)} <b>禁 Ping（ICMP 无响应）</b></div></div>`;
+    } else if (cs.sent) {
+      pingCard = `<div class="card"><h2>双路延迟实测（有线至 AC 基线 vs 终端无线端到端）</h2><div class="scope-pills">
+        <span class="scope-pill">AC 基线(${esc(pp.ac_host)})：<b>${esc(acs.avg_ms)}ms</b> (P95 ${esc(acs.p95_ms)}ms · 丢包 ${esc(acs.loss_pct)}%)</span>
+        <span class="scope-pill">终端(${esc(pp.victim_ip)})：均值 <b>${esc(cs.avg_ms)}ms</b> · P95 <b>${esc(cs.p95_ms)}ms</b> · 抖动 <b>${esc(cs.jitter_ms)}ms</b> · 丢包 <b>${esc(cs.loss_pct)}%</b></span>
+        <span class="scope-pill">无线附加 P95：<b>${esc(pp.wifi_delta_p95_ms)}ms</b></span>
+      </div></div>`;
+    }
+  }
   const auditCard = csum.length ? `<div class="card"><h2>本次采集命令与 AC 来源清单 <span class="mut" style="font-size:12px;font-weight:400">（共 ${csum.length} 类只读命令 · 涉及 AC：${esc([...new Set(csum.map(x => x.host).filter(Boolean))].join(", "))}）</span></h2>
       <div class="tbl-wrap"><table><thead><tr><th>阶段</th><th>目标 AC</th><th>只读命令 (show)</th><th>状态</th><th>次数</th><th>平均耗时</th><th>数据清洗与说明</th></tr></thead><tbody>
-      ${csum.map(c => { const st = c.status || "ok"; const stTxt = { ok: "成功", empty: "0字节降级", skipped: "已清洗跳过", error: "失败" }[st] || st; return `<tr><td>${esc(c.stage)}</td><td>${esc(c.host)}</td><td>${esc(c.cmd)}</td><td>${esc(stTxt)}</td><td>×${esc(c.count || 1)}</td><td>${esc(c.avg_ms || 0)}ms</td><td>${esc(c.note || "—")}</td></tr>`; }).join("")}
+      ${csum.map(c => { const st = c.status || "ok"; const stTxt = { ok: "成功", empty: "0字节降级", skipped: "已清洗跳过", error: "失败", blocked: "安全拦截" }[st] || st; return `<tr><td>${esc(c.stage)}</td><td>${esc(c.host)}</td><td>${esc(c.cmd)}</td><td>${esc(stTxt)}</td><td>×${esc(c.count || 1)}</td><td>${esc(c.avg_ms || 0)}ms</td><td>${esc(c.note || "—")}</td></tr>`; }).join("")}
       </tbody></table></div></div>` : "";
   return `<div class="verdict v-${esc(diag.primary_layer || "none")}">
       <div class="health-bar${barCls}"></div>
@@ -379,12 +400,13 @@ function viewDone(d) {
       ${tv.note ? `<div class="vd">${esc(tv.note)}</div>` : ""}
       ${ctxPills}
     </div>
+    ${pingCard}
     <div class="layers-grid">${layerCards}</div>
     ${tv.series && tv.series.length ? `<div class="card">
       <h2>空口微突发与卡顿打点时间轴 <span class="mut" style="font-size:12px;font-weight:400">（青蓝面积=1s Busy · Aruba 橙虚线=100ms 微突发峰值 · 红线=打点）</span></h2>
       ${renderTimelineSvg(tv.series, le)}
-      ${le.length ? `<div style="margin-top:12px" class="tbl-wrap"><table><thead><tr><th>打点时间</th><th>最近轮次</th><th>CH_BUSY</th><th>微突发峰值</th><th>下行重传</th><th>上行重传</th><th>WMM/PS丢包</th></tr></thead><tbody>
-        ${le.map(x => { const sn = x.snapshot || {}; return `<tr class="hot"><td>${esc(x.iso)}</td><td>R${esc(x.nearest_round)} (±${esc(x.offset_s)}s)</td><td>${esc(sn.radio_busy_1s)}%</td><td>${esc(sn.radio_microburst_max)}%</td><td>${esc(sn.victim_tx_retry_pct)}%</td><td>${sn.victim_rx_retry_pct != null ? sn.victim_rx_retry_pct + "%" : "—"}</td><td>${esc(sn.victim_wmm_drops || 0)} / ${esc(sn.victim_ps_timeouts || 0)}</td></tr>`; }).join("")}
+      ${le.length ? `<div style="margin-top:12px" class="tbl-wrap"><table><thead><tr><th>打点时间</th><th>最近轮次</th><th>CH_BUSY</th><th>微突发峰值</th><th>终端RTT / 无线附加</th><th>下行重传</th><th>上行重传</th><th>WMM/PS丢包</th></tr></thead><tbody>
+        ${le.map(x => { const sn = x.snapshot || {}; const pingCol = sn.ping_client_ms != null ? `${sn.ping_client_ms}ms / +${sn.ping_wifi_delta_ms != null ? sn.ping_wifi_delta_ms : "—"}ms` : "—"; return `<tr class="hot"><td>${esc(x.iso)}</td><td>R${esc(x.nearest_round)} (±${esc(x.offset_s)}s)</td><td>${esc(sn.radio_busy_1s)}%</td><td>${esc(sn.radio_microburst_max)}%</td><td>${esc(pingCol)}</td><td>${esc(sn.victim_tx_retry_pct)}%</td><td>${sn.victim_rx_retry_pct != null ? sn.victim_rx_retry_pct + "%" : "—"}</td><td>${esc(sn.victim_wmm_drops || 0)} / ${esc(sn.victim_ps_timeouts || 0)}</td></tr>`; }).join("")}
       </tbody></table></div>` : ""}
     </div>` : ""}
     <div class="card"><h2>下载交付件</h2>
@@ -410,16 +432,14 @@ function renderTabBody(a, tab) {
     const rds = Object.entries(a.radio || {});
     const rad = meta.ap_radar_logs || {};
     if (!rds.length) return '<div class="mut">当前任务无 Radio 空口采样数据（终端离线且 24h 内无历史关联 AP）。</div>';
-    return `<div class="tbl-wrap"><table><thead><tr><th>Radio</th><th>频段/信道</th><th>EIRP(dBm)</th><th>Busy均值/最大</th><th>100ms微突发峰值/P95</th><th>本AP空口</th><th>外部占用</th><th>WMM丢包</th><th>省电超时</th><th>信道切换</th></tr></thead><tbody>
+    return `<div class="tbl-wrap"><table><thead><tr><th>Radio</th><th>频段/信道</th><th>EIRP(dBm)</th><th>Busy均值/P95/最大</th><th>100ms微突发峰值/P95</th><th>本AP空口</th><th>WMM丢包</th><th>省电超时</th><th>信道切换</th></tr></thead><tbody>
       ${rds.map(([rd, r]) => {
         const pr = (a.per_radio || {})[rd] || {};
-        const eirpTxt = r.eirp != null ? (r.eirp + (r.eirp_asymmetry_risk ? ' <span style="color:var(--bad-txt)">⚠偏高</span>' : "")) : "—";
-        return `<tr class="${r.eirp_asymmetry_risk || (r.channel_changes || 0) > 0 ? "hot" : ""}"><td>r${esc(rd)}</td><td>${esc(r.band)}/${esc(r.chan)}</td>
-          <td>${eirpTxt}</td>
-          <td>${(r.channel_busy_1s_avg || 0).toFixed(1)}% / ${esc(r.channel_busy_1s_max)}%</td>
+        return `<tr class="${(r.channel_changes || 0) > 0 || (r.radio_resets || 0) > 0 ? "hot" : ""}"><td>r${esc(rd)}</td><td>${esc(r.band)}/${esc(r.chan)}</td>
+          <td>${r.eirp != null ? esc(r.eirp) : "—"}</td>
+          <td>${(r.channel_busy_1s_avg || 0).toFixed(1)}% / ${esc(r.channel_busy_1s_p95)}% / ${esc(r.channel_busy_1s_max)}%</td>
           <td><b>${esc(r.microburst_max)}%</b> / ${esc(r.microburst_p95)}%</td>
           <td>${(pr.effective_own_airtime_pct || 0).toFixed(2)}%</td>
-          <td>${pr.external_busy_pct != null ? pr.external_busy_pct.toFixed(1) + " pt" : "—"}</td>
           <td>${esc(r.wmm_total_drops || 0)}</td><td>${esc(r.ps_queue_timeouts || 0)}</td><td>${esc(r.channel_changes || 0)}</td></tr>`;
       }).join("")}</tbody></table></div>
       ${(rad.count || 0) > 0 ? `<h3 style="font-size:13.5px;margin:14px 0 8px">DFS 雷达日志（${rad.count} 条）</h3><div class="tbl-wrap"><table><thead><tr><th>记录</th></tr></thead><tbody>${(rad.rows || []).slice(0, 15).map(x => `<tr class="hot"><td>${esc(JSON.stringify(x).slice(0, 260))}</td></tr>`).join("")}</tbody></table></div>` : ""}`;
@@ -481,7 +501,7 @@ function renderTabBody(a, tab) {
     const bl = oe ? (oe.blacklist_hits || []) : (meta.blacklist && meta.blacklist.blacklisted ? [meta.blacklist] : []);
     const koHits = [...(ko.victim_rows || []), ...(ko.victim_lines || [])];
     const hasRealAaaOos = (d1.findings || []).some(f => f.includes("Out-of-Service"));
-    return `${meta.l2_only_dhcp_fault ? `<div class="note" style="border-color:var(--bad);background:var(--bad-soft);color:var(--bad-txt)">◆ 实锤 L2_ONLY_NO_IP：终端在 L2 station-table 已关联，但 L3 user-table 无 IP 表项（典型 DHCP 失败）！</div>` : ""}
+    return `${meta.l2_only_dhcp_fault ? `<div class="note" style="border-color:var(--warn);background:var(--warn-soft);color:var(--warn-txt)">▲ 疑似 L2/L3 分离：终端在 L2 station-table 已关联，L3 user-table 暂未查到 IP，需复核 DHCP 租约/认证进度/IPv6-only/采样时间差。</div>` : ""}
       ${bl.length ? `<div class="note" style="border-color:var(--bad);background:var(--bad-soft);color:var(--bad-txt)">◆ 终端命中黑名单：${esc(JSON.stringify(bl).slice(0, 260))}</div>` : ""}
       ${hasRealAaaOos ? `<div class="note" style="border-color:var(--bad);background:var(--bad-soft);color:var(--bad-txt)">◆ 检测到 RADIUS/AAA 服务器处于 Out-of-Service！</div>` : ""}
       ${koHits.length ? `<h3 style="font-size:13.5px;margin:12px 0 8px">AP Kickout 踢出记录（命中 ${koHits.length} 条）</h3><div class="tbl-wrap"><table><thead><tr><th>记录详情</th></tr></thead><tbody>${koHits.slice(0, 20).map(x => `<tr class="hot"><td>${esc(typeof x === "string" ? x : JSON.stringify(x)).slice(0, 260)}</td></tr>`).join("")}</tbody></table></div>` : ""}
@@ -591,4 +611,8 @@ async function delTask(id) {
   catch (e) { toast(e.message, true); }
 }
 
-go("new");
+try {
+  go("new");
+} catch (e) {
+  if (window.__SHOW_ERR) window.__SHOW_ERR("首屏渲染异常", (e && e.stack) || String(e));
+}

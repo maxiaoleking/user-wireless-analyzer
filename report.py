@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""把 analyze.py (v3.0.0 全栈 6 维) 的结果渲染成交付物：Excel(多 sheet) + 单文件自包含 HTML。
+"""把 analyze.py (v3.1.0 全栈 6 维) 的结果渲染成交付物：Excel(多 sheet) + 单文件自包含 HTML。
 
-支持在线多轮采样分析、L2_ONLY_NO_IP DHCP 实锤、离线连接故障分析(offline_mode)。
+支持在线多轮采样分析、双路 Ping 端到端延迟/抖动/丢包实测、离线连接故障分析(offline_mode)。
 HTML 铁律：inline CSS/JS，零外部依赖，Aruba Central 浅色视觉，SVG 严格不出轴。
 """
 import argparse
@@ -12,7 +12,7 @@ import sys
 
 
 def _status_sym(st):
-    return {"ISSUE": "◆ 实锤", "WARN": "▲ 告警", "OK": "● 已排除", "UNKNOWN": "○ 证据缺失"}.get(st, st)
+    return {"ISSUE": "◆ 强证据", "WARN": "▲ 疑似异常", "OK": "● 已排除", "UNKNOWN": "○ 证据缺失"}.get(st, st)
 
 
 # ---------------------------------------------------------------------------
@@ -55,6 +55,22 @@ def write_excel(o, path):
     v = o.get("verdict") or {}
     diag = o.get("diagnosis") or {}
     dp = o.get("datapath_summary") or {}
+    pp = o.get("ping_summary") or {}
+    env = o.get("env_info") or {}
+    ping_txt = "未采集"
+    if pp.get("available"):
+        acs = pp.get("ac") or {}
+        cs = pp.get("client") or {}
+        if pp.get("icmp_blocked"):
+            ping_txt = "AC均值=%sms(丢包%s%%) | 终端 %s 禁Ping(ICMP无响应)" % (
+                acs.get("avg_ms"), acs.get("loss_pct"), pp.get("victim_ip"))
+        elif cs.get("sent"):
+            ping_txt = "AC均值=%sms(丢包%s%%) | 终端均值=%sms P95=%sms 抖动=%sms 丢包=%s%% (无线附加P95=%sms)" % (
+                acs.get("avg_ms"), acs.get("loss_pct"), cs.get("avg_ms"), cs.get("p95_ms"),
+                cs.get("jitter_ms"), cs.get("loss_pct"), pp.get("wifi_delta_p95_ms"))
+        elif acs.get("sent"):
+            ping_txt = "AC有线基线均值=%sms P95=%sms 丢包=%s%%" % (
+                acs.get("avg_ms"), acs.get("p95_ms"), acs.get("loss_pct"))
     srows = [
         ["6 维全栈主定界结论", diag.get("headline", "n/a")],
         ["主故障维 / 置信度", "%s / %s" % (diag.get("primary_layer", "n/a"),
@@ -62,20 +78,24 @@ def write_excel(o, path):
         ["", ""],
         ["控制器", "%s:%s" % (m.get("host"), m.get("port")) if m.get("host")
          else ", ".join(m.get("hosts") or [])],
+        ["AC 型号 / AOS 版本 / 命令成功率", "%s / %s / %s%%" % (
+            env.get("ac_model") or "—", env.get("aos_version") or "—",
+            env.get("command_success_rate_pct") if env.get("command_success_rate_pct") is not None else "—")],
         ["AP", m.get("ap") or "—"],
         ["AP 型号 / Group", "%s / %s" % ((m.get("ap_info") or {}).get("type"),
                                         (m.get("ap_info") or {}).get("group"))],
         ["采样轮数", o.get("rounds", 0)],
         ["观测窗口 (s)", round(o.get("window_s", 0), 1)],
         ["", ""],
+        ["双路 Ping 延迟实测 (AC有线 vs 终端无线)", ping_txt],
         ["本 AP 全部客户端合计 airtime (% of window)",
          round(v.get("own_airtime_pct_of_window") or 0, 4)],
         ["最忙 radio (r%s) Channel Busy 均值 (%%)" % v.get("busiest_radio", "?"),
          round(v.get("max_channel_busy_avg_pct") or 0, 1)],
-        ["该 radio 外部占用 (百分点)",
-         round(v["external_busy_pct"], 1) if v.get("external_busy_pct") is not None else "n/a"],
         ["Datapath 会话 D(拦截) / Y(上游无回包)",
-         "%d / %d (总活跃会话 %d)" % (dp.get("deny_count", 0), dp.get("nosyn_count", 0), dp.get("total_sessions", 0))
+         "%d(持续%d) / %d(持续%d) (总活跃会话 %d)" % (
+             dp.get("deny_count", 0), dp.get("persisted_deny", 0),
+             dp.get("nosyn_count", 0), dp.get("persisted_nosyn", 0), dp.get("total_sessions", 0))
          if dp.get("available") else "未采集"],
         ["", ""],
         ["假设B 信道时间霸占", v.get("conclusion", "n/a")],
@@ -100,23 +120,22 @@ def write_excel(o, path):
             ["用户指定故障客户端", tv["mac"]],
             ["指定客户端状态 / 归因", "%s / %s" % (tv["status"], tv["attribution"])],
             ["指定客户端 MCS 主落点 / 低阶(0-3)占比",
-             ("MCS%s / %.1f%% (%s)" % (mcs["dominant"], mcs["low_pct"], mcs.get("source")))
+             ("MCS%s / %.1f%% (%s, %d帧)" % (mcs["dominant"], mcs["low_pct"], mcs.get("source"), mcs["total"]))
              if mcs.get("total") else "无"],
             ["指定客户端说明", tv.get("note", "")],
         ]
     sheet("summary", ["项目", "值"], srows, [44, 76])
 
-    # ---- radio（含 EIRP 功率非对称 / 微突发 / WMM 丢包 / 信道切换）----
+    # ---- radio（并列呈现 Channel Busy 均值/P95/最大 + 100ms 微突发 + 本 AP 数据空口%）----
     rr, rhl = [], []
     for i, (rd, r) in enumerate(sorted((o.get("radio") or {}).items())):
         pr = (o.get("per_radio") or {}).get(rd, {})
-        if r.get("eirp_asymmetry_risk") or (r.get("channel_changes") or 0) > 0:
+        if (r.get("channel_changes") or 0) > 0 or (r.get("radio_resets") or 0) > 0:
             rhl.append(i)
         rr.append([
-            "r%s" % rd, r.get("band"), r.get("chan"),
-            r.get("eirp"), "高(>21dBm)" if r.get("eirp_asymmetry_risk") else "正常",
+            "r%s" % rd, r.get("band"), r.get("chan"), r.get("eirp"),
             round(r["channel_busy_1s_avg"], 1) if r.get("channel_busy_1s_avg") is not None else None,
-            r.get("channel_busy_1s_max"),
+            r.get("channel_busy_1s_p95"), r.get("channel_busy_1s_max"),
             r.get("microburst_max"), r.get("microburst_p95"), r.get("microburst_over_50_cnt"),
             r.get("noise_floor"),
             r.get("wmm_total_drops"), r.get("ps_queue_timeouts"),
@@ -124,16 +143,15 @@ def write_excel(o, path):
             round(r.get("ap_total_airtime_pct") or 0, 3),
             pr.get("n_clients"),
             round(pr.get("effective_own_airtime_pct") or 0, 3),
-            round(pr["external_busy_pct"], 1) if pr.get("external_busy_pct") is not None else None,
         ])
     if rr:
         sheet("radio", [
-            "radio", "频段", "信道", "EIRP(dBm)", "功率对称",
-            "CH_BUSY均值%", "CH_BUSY最大%",
+            "radio", "频段", "信道", "EIRP(dBm)",
+            "CH_BUSY均值%", "CH_BUSY_P95%", "CH_BUSY最大%",
             "100ms微突发峰值%", "微突发P95%", "微突发>=50次数", "噪声底",
             "WMM丢包", "省电超时", "信道切换", "Radio重置",
-            "AP级空口%", "客户端数", "本AP有效空口%", "外部占用(pt)"], rr,
-            [8, 8, 8, 10, 11, 13, 13, 15, 11, 14, 9, 10, 10, 10, 10, 12, 10, 14, 14], rhl)
+            "AP级空口%", "客户端数", "本AP有效空口%"], rr,
+            [8, 8, 8, 10, 13, 13, 13, 15, 11, 14, 9, 10, 10, 10, 10, 12, 10, 14], rhl)
 
     # ---- clients（含 MCS 0-11 降速分布 / 上行重传 / 峰值空口 / WMM 丢包）----
     cr, hl = [], []
@@ -226,13 +244,14 @@ def write_excel(o, path):
             ler.append([
                 x.get("iso"), x.get("label"), x.get("nearest_round"), x.get("offset_s"),
                 sn.get("radio_busy_1s"), sn.get("radio_microburst_max"),
+                sn.get("ping_client_ms"), sn.get("ping_wifi_delta_ms"),
                 sn.get("victim_tx_retry_pct"), sn.get("victim_rx_retry_pct"),
                 sn.get("victim_wmm_drops"), sn.get("victim_ps_timeouts"),
             ])
         sheet("卡顿打点对齐", [
             "打点时间", "标签", "最近轮次", "时间差(s)", "CH_BUSY%", "微突发峰值%",
-            "下行重传%", "上行重传%", "WMM丢包", "省电超时"], ler,
-            [20, 14, 10, 10, 10, 12, 10, 10, 10, 10])
+            "终端RTT(ms)", "无线附加RTT(ms)", "下行重传%", "上行重传%", "WMM丢包", "省电超时"], ler,
+            [20, 14, 10, 10, 10, 12, 12, 14, 10, 10, 10, 10])
 
     # ---- 2.4G + 5G 同频邻居 ----
     ccr = []
@@ -491,19 +510,27 @@ def write_html(o, path):
     tv = o.get("target_victim")
     le = o.get("lag_event_correlations") or []
     dp = o.get("datapath_summary") or {}
+    pp = o.get("ping_summary") or {}
+    env = o.get("env_info") or {}
+    env_spans = []
+    if env.get("ac_model") or env.get("aos_version"):
+        env_spans.append("<span>%s · AOS %s</span>" % (esc(env.get("ac_model") or "Aruba AC"), esc(env.get("aos_version") or "—")))
+    if env.get("command_success_rate_pct") is not None:
+        env_spans.append("<span>命令成功率 %s%%</span>" % esc(env.get("command_success_rate_pct")))
     P = [
         "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>",
         "<meta name='viewport' content='width=device-width,initial-scale=1'>",
         "<title>Aruba 全栈 6 维取证报告 · %s</title>" % esc(m.get("ap") or m.get("victim_mac")),
         "<style>%s</style></head><body>" % CSS,
         "<header><div class='wrap'>",
-        "<div class='kicker'>Aruba AOS8 Full-Stack 6D Diagnostics · v3.0.0 · show-only</div>",
+        "<div class='kicker'>Aruba AOS8 Full-Stack 6D Diagnostics · v3.1.0 · show-only</div>",
         "<h1>Aruba 全栈 6 维无线故障取证报告</h1>",
-        "<div class='sub'>基于 AC 只读采集构建 L1 射频到 L7 会话与上游的 6 维实证定界链，零配置下发、不执行 write memory。</div>",
+        "<div class='sub'>基于 AC 只读采集与双路延迟实测构建 L1 射频到 L7 会话与上游的 6 维实证定界链，零配置下发、不执行 write memory。</div>",
         "<div class='meta'>",
         "<span>AP %s</span>" % esc(m.get("ap") or "离线取证"),
         "<span>终端 %s</span>" % esc(m.get("victim_mac") or "全 AP 体检"),
         "<span>%d 轮 · %.1fs</span>" % (o.get("rounds", 0), o.get("window_s", 0)),
+        "".join(env_spans),
         "</div></div></header><div class='wrap'>",
     ]
 
@@ -514,6 +541,18 @@ def write_html(o, path):
                  " ok" if is_clean else "",
                  esc(diag.get("primary_layer")), esc(diag.get("confidence")),
                  esc(diag.get("headline"))))
+    if pp.get("available"):
+        acs = pp.get("ac") or {}
+        cs = pp.get("client") or {}
+        if pp.get("icmp_blocked"):
+            P.append("<div class='chart'><h4>双路延迟实测（ICMP Ping）</h4><p class='note'>有线至 AC(%s) 均值 <b>%sms</b> / P95 %sms / 丢包 %s%%；终端 %s <b>禁 Ping (ICMP 无响应)</b>。</p></div>"
+                     % (esc(pp.get("ac_host")), esc(acs.get("avg_ms")), esc(acs.get("p95_ms")), esc(acs.get("loss_pct")), esc(pp.get("victim_ip"))))
+        elif cs.get("sent"):
+            P.append("<div class='chart'><h4>双路延迟实测（AC 有线基线 vs 终端无线端到端）</h4>"
+                     "<p class='note'>AC(%s)：均值 <b>%sms</b> · P95 %sms · 丢包 %s%% &nbsp;|&nbsp; 终端(%s)：均值 <b>%sms</b> · P95 <b>%sms</b> · 抖动 <b>%sms</b> · 丢包 <b>%s%%</b> &nbsp;|&nbsp; 无线附加 P95：<b>%sms</b></p></div>"
+                     % (esc(pp.get("ac_host")), esc(acs.get("avg_ms")), esc(acs.get("p95_ms")), esc(acs.get("loss_pct")),
+                        esc(pp.get("victim_ip")), esc(cs.get("avg_ms")), esc(cs.get("p95_ms")),
+                        esc(cs.get("jitter_ms")), esc(cs.get("loss_pct")), esc(pp.get("wifi_delta_p95_ms"))))
     P.append("<div class='layers'>")
     for lk, lv in (diag.get("layers") or {}).items():
         st = lv.get("status", "UNKNOWN")
@@ -535,25 +574,23 @@ def write_html(o, path):
                  % (esc(tv.get("radio")), timeline_svg(tv["series"], le)))
         P.append(mcs_html((tv.get("record") or {}).get("mcs")))
 
-    # 02 Radio 汇总表（含 EIRP）
+    # 02 Radio 汇总表（并列呈现 Channel Busy 均值/P95/最大 + 微突发 + 本 AP 数据空口%）
     if o.get("radio"):
-        P.append("<h2><span class='num'>02</span>Radio 侧空口、功率对称与队列丢包</h2><div class='rule'></div>")
-        P.append("<table><thead><tr><th>radio</th><th>频段/信道</th><th>EIRP(dBm)</th><th>CH_BUSY均值/最大</th>"
-                 "<th>100ms微突发峰值/P95</th><th>本AP有效空口</th><th>外部占用</th>"
+        P.append("<h2><span class='num'>02</span>Radio 侧空口、微突发与队列丢包</h2><div class='rule'></div>")
+        P.append("<table><thead><tr><th>radio</th><th>频段/信道</th><th>EIRP(dBm)</th><th>CH_BUSY 均值/P95/最大</th>"
+                 "<th>100ms微突发峰值/P95</th><th>本AP有效空口</th>"
                  "<th>WMM丢包</th><th>省电超时</th><th>信道切换</th></tr></thead><tbody>")
         for rd, r in sorted(o["radio"].items()):
             pr = (o.get("per_radio") or {}).get(rd, {})
-            bad_r = r.get("eirp_asymmetry_risk") or (r.get("channel_changes") or 0) > 0
-            eirp_s = ("%s%s" % (r["eirp"], " ⚠偏高" if r.get("eirp_asymmetry_risk") else "")) if r.get("eirp") is not None else "—"
-            P.append("<tr%s><td class='mono'>r%s</td><td>%s / %s</td><td>%s</td><td>%.1f%% / %s%%</td>"
-                     "<td><b>%s%%</b> / %s%%</td><td>%.2f%%</td><td>%s pt</td>"
+            bad_r = (r.get("channel_changes") or 0) > 0 or (r.get("radio_resets") or 0) > 0
+            P.append("<tr%s><td class='mono'>r%s</td><td>%s / %s</td><td>%s</td><td>%.1f%% / %s%% / %s%%</td>"
+                     "<td><b>%s%%</b> / %s%%</td><td>%.2f%%</td>"
                      "<td>%d</td><td>%d</td><td>%d</td></tr>" % (
                          " class='bad'" if bad_r else "",
-                         rd, esc(r.get("band")), esc(r.get("chan")), esc(eirp_s),
-                         r.get("channel_busy_1s_avg") or 0, esc(r.get("channel_busy_1s_max")),
+                         rd, esc(r.get("band")), esc(r.get("chan")), esc(r.get("eirp")),
+                         r.get("channel_busy_1s_avg") or 0, esc(r.get("channel_busy_1s_p95")), esc(r.get("channel_busy_1s_max")),
                          esc(r.get("microburst_max")), esc(r.get("microburst_p95")),
                          pr.get("effective_own_airtime_pct") or 0,
-                         ("%.1f" % pr["external_busy_pct"]) if pr.get("external_busy_pct") is not None else "—",
                          r.get("wmm_total_drops") or 0, r.get("ps_queue_timeouts") or 0,
                          r.get("channel_changes") or 0))
         P.append("</tbody></table>")
@@ -702,7 +739,7 @@ def write_html(o, path):
     else:
         P.append("<p class='note'>无命令审计记录。</p>")
 
-    P.append("<footer>本报告由 Aruba 空口与无线全栈 6 维取证工具链 v3.0.0 自动生成 · 全程只读 show 命令 · 零配置下发</footer>")
+    P.append("<footer>本报告由 Aruba 空口与无线全栈 6 维取证工具链 v3.1.0 自动生成 · 全程只读 show 命令 · 零配置下发</footer>")
     P.append("</div>"
              "<script>if(window.self===window.top&&location.hostname==='127.0.0.1'){"
              "var b=document.createElement('button');b.textContent='← 返回主页面';"

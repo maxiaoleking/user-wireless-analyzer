@@ -1,4 +1,4 @@
-# 空口归因 v3.0.0 · Windows 10/11 卸载脚本
+# 空口归因 v3.1.0 · Windows 10/11 卸载脚本
 $ErrorActionPreference = "SilentlyContinue"
 $Dest = Join-Path $env:LOCALAPPDATA "Programs\AirtimeAnalyzer"
 $DesktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "空口归因.lnk"

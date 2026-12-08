@@ -31,7 +31,41 @@ _SSL_CTX = ssl.create_default_context()
 _SSL_CTX.check_hostname = False
 _SSL_CTX.verify_mode = ssl.CERT_NONE
 
+_SSL_CTX_STRICT = ssl.create_default_context()
+
 DEFAULT_PORTS = (4343, 443)
+
+_SHOW_CMD_RE = re.compile(r"^show\s+[A-Za-z0-9_.:/@\-\s]+$")
+_CLI_ARG_RE = re.compile(r"^[A-Za-z0-9_.:/@\-]+$")
+_FORBIDDEN_CHARS = (";", "|", "&", "\n", "\r", "`", "$", ">", "<", "\"", "'")
+
+
+def validate_readonly_cmd(command):
+    """代码级只读白名单校验: 仅放行单条 show 命令, 禁止配置命令与任何注入字符。"""
+    if not isinstance(command, str):
+        raise ArubaError("命令类型非法: %r" % (type(command),))
+    cmd = command.strip()
+    if not cmd:
+        raise ArubaError("空命令被拒绝")
+    for ch in _FORBIDDEN_CHARS:
+        if ch in cmd:
+            raise ArubaError("只读安全拦截: 命令含禁止字符 %r -> %s" % (ch, cmd[:80]))
+    if not _SHOW_CMD_RE.match(cmd):
+        raise ArubaError("只读安全拦截: 仅允许 `show <参数>` 只读命令 -> %s" % cmd[:80])
+    return cmd
+
+
+def validate_cli_arg(value, label="参数"):
+    """校验拼接进 show 命令的动态参数 (AP名/Role/Profile), 阻断空格与注入字符。"""
+    if not isinstance(value, str) or not value.strip():
+        raise ArubaError("%s 不能为空" % label)
+    v = value.strip()
+    for ch in _FORBIDDEN_CHARS:
+        if ch in v:
+            raise ArubaError("%s 含非法字符 %r: %r" % (label, ch, v[:60]))
+    if not _CLI_ARG_RE.match(v):
+        raise ArubaError("%s 格式非法(仅允许字母/数字/_.:/@-): %r" % (label, v[:60]))
+    return v
 
 
 class ArubaError(RuntimeError):
@@ -137,23 +171,26 @@ class Result(object):
 
 
 class ArubaClient(object):
-    def __init__(self, host, username, password, port=None, timeout=40,
-                 use_csrf=None, candidates=DEFAULT_PORTS):
-        """use_csrf: None=auto(先带 CSRF, 失败降级), True=强制, False=不带"""
+    def __init__(self, host, username, password, port=None, timeout=30,
+                 use_csrf=None, candidates=DEFAULT_PORTS, verify_tls=False):
+        """use_csrf: None=auto(先带 CSRF, 失败降级), True=强制, False=不带;
+        verify_tls: 默认 False(兼容企业内网自签名 AC 证书), True 时启用严格证书校验。"""
         self.host = host
         self.username = username
         self.password = password
         self.timeout = timeout
         self.port = port
         self.candidates = tuple(candidates)
+        self.verify_tls = bool(verify_tls)
         self.token = None
         self.csrf = None
         self.cookie = None
         self.use_csrf = use_csrf
         self.audit_log = []
+        ssl_ctx = _SSL_CTX_STRICT if self.verify_tls else _SSL_CTX
         self.opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
-            urllib.request.HTTPSHandler(context=_SSL_CTX),
+            urllib.request.HTTPSHandler(context=ssl_ctx),
             urllib.request.HTTPCookieProcessor(CookieJar()),
         )
 
@@ -271,6 +308,15 @@ class ArubaClient(object):
         })
 
     def run(self, command):
+        try:
+            command = validate_readonly_cmd(command)
+        except ArubaError as e:
+            self.audit_log.append({
+                "ts": time.strftime("%H:%M:%S"), "host": self.host, "port": self.port,
+                "cmd": str(command)[:120], "status": "blocked", "elapsed_ms": 0.0,
+                "note": str(e)[:120],
+            })
+            raise
         if not self.token:
             raise ArubaError("尚未 login")
         t0 = time.time()
@@ -338,13 +384,16 @@ def main():
     ap.add_argument("--outdir", default=".")
     ap.add_argument("--tag", default="probe")
     ap.add_argument("--csrf", choices=["auto", "on", "off"], default="auto")
-    ap.add_argument("--timeout", type=float, default=40.0)
+    ap.add_argument("--timeout", type=float, default=30.0)
+    ap.add_argument("--verify-tls", action="store_true", default=False,
+                    help="启用严格 HTTPS 证书校验(默认关闭以兼容内网自签名 AC 证书)")
     ap.add_argument("--head", type=int, default=6)
     args = ap.parse_args()
 
     use_csrf = {"auto": None, "on": True, "off": False}[args.csrf]
     c = ArubaClient(args.host, args.user, args.password, port=args.port,
-                    timeout=args.timeout, use_csrf=use_csrf)
+                    timeout=args.timeout, use_csrf=use_csrf,
+                    verify_tls=args.verify_tls)
     port, how = c.detect_port()
     print("[port] %s (%s)" % (port, how))
     li = c.login()

@@ -36,8 +36,9 @@ def norm_mac(s):
     return ":".join(h[i:i + 2] for i in range(0, 12, 2))
 
 
-def _connect(host, user, password, port=None, timeout=40):
-    c = ArubaClient(host, user, password, port=port, timeout=timeout)
+def _connect(host, user, password, port=None, timeout=30, verify_tls=False):
+    c = ArubaClient(host, user, password, port=port, timeout=timeout,
+                    verify_tls=verify_tls)
     c.detect_port()
     c.login()
     return c
@@ -151,8 +152,8 @@ def _active_ap(c, ap_name):
     return None, r
 
 
-def locate(hosts, user, password, mac, port=None, timeout=40, outdir=None,
-           logger=None):
+def locate(hosts, user, password, mac, port=None, timeout=30, outdir=None,
+           logger=None, verify_tls=False):
     """逐台 AC L2+L3 双表定位。返回结构化 dict。"""
     _log = logger or log
     mac = norm_mac(mac)
@@ -164,7 +165,8 @@ def locate(hosts, user, password, mac, port=None, timeout=40, outdir=None,
         q = {"host": host}
         out["queried"].append(q)
         try:
-            c = _connect(host, user, password, port=port, timeout=timeout)
+            c = _connect(host, user, password, port=port, timeout=timeout,
+                         verify_tls=verify_tls)
         except Exception as e:
             q["error"] = "%s: %s" % (type(e).__name__, str(e)[:200])
             _log("%s 登录失败: %s" % (host, q["error"]))
@@ -309,7 +311,8 @@ def locate(hosts, user, password, mac, port=None, timeout=40, outdir=None,
     db, db_host = None, None
     for h in [hit["host"]] + [x for x in hosts if x != hit["host"]]:
         try:
-            c = _connect(h, user, password, port=port, timeout=timeout)
+            c = _connect(h, user, password, port=port, timeout=timeout,
+                         verify_tls=verify_tls)
         except Exception as e:
             _log("%s ap database 兜底登录失败: %s" % (h, str(e)[:120]))
             continue
@@ -339,7 +342,8 @@ def locate(hosts, user, password, mac, port=None, timeout=40, outdir=None,
     out["collect_port"] = None
 
     try:
-        c2 = _connect(collect_host, user, password, port=port, timeout=timeout)
+        c2 = _connect(collect_host, user, password, port=port, timeout=timeout,
+                      verify_tls=verify_tls)
     except Exception as e:
         out["verdict"] = "COLLECT_HOST_UNREACHABLE"
         out["statement"] = ("AP 归属控制器 %s 无法用给定凭证登录: %s。"
@@ -365,7 +369,7 @@ def locate(hosts, user, password, mac, port=None, timeout=40, outdir=None,
 
     if is_l2_only:
         out["statement"] = (
-            "MAC %s 仅在 L2 station-table 关联到 AP %s，但 L3 user-table 无 IP 表项（实锤 DHCP/L3 故障）; "
+            "MAC %s 仅在 L2 station-table 关联到 AP %s，L3 user-table 暂未查到 IP（疑似 L2/L3 分离，需复核 DHCP 租约/认证状态/IPv6-only/采样时间差）; "
             "采集控制器 %s:%s" % (mac, ap_name, collect_host, out["collect_port"]))
     else:
         out["statement"] = ("MAC %s -> AP %s (BSSID %s, ESSID %s, %s); 采集控制器 %s:%s"
@@ -374,8 +378,8 @@ def locate(hosts, user, password, mac, port=None, timeout=40, outdir=None,
     return out
 
 
-def offline_evidence(hosts, user, password, mac, port=None, timeout=40,
-                     logger=None):
+def offline_evidence(hosts, user, password, mac, port=None, timeout=30,
+                     logger=None, verify_tls=False):
     """连接故障 / 离线终端多 AC 历史取证（全部只读 show, 失败降级不阻塞）。"""
     from collect import (probe_clock, probe_auth_tracebuf, probe_blacklist,
                          probe_user_log, probe_cluster_health)
@@ -392,7 +396,8 @@ def offline_evidence(hosts, user, password, mac, port=None, timeout=40,
     for idx, host in enumerate(hosts):
         hrec = {"host": host}
         try:
-            c = _connect(host, user, password, port=port, timeout=timeout)
+            c = _connect(host, user, password, port=port, timeout=timeout,
+                         verify_tls=verify_tls)
         except Exception as e:
             hrec["error"] = "%s: %s" % (type(e).__name__, str(e)[:200])
             out["per_host"][host] = hrec
@@ -431,12 +436,13 @@ def offline_evidence(hosts, user, password, mac, port=None, timeout=40,
 
 
 def resolve_ap_host(hosts, user, password, ap_name, port=None, timeout=25,
-                    logger=None):
+                    logger=None, verify_tls=False):
     """在多 AC/cluster 中查找指定 AP 的归属采集控制器(Switch IP / AAC)。"""
     _log = logger or log
     for h in hosts:
         try:
-            c = _connect(h, user, password, port=port, timeout=timeout)
+            c = _connect(h, user, password, port=port, timeout=timeout,
+                         verify_tls=verify_tls)
         except Exception as e:
             _log("%s 查询 AP 归属登录失败: %s" % (h, str(e)[:120]))
             continue
@@ -476,7 +482,7 @@ def render(o):
                 u.get("IP"), u.get("Role"),
                 "有" if o.get("has_ipv4") else "缺失"))
         elif o.get("l2_only_dhcp_fault"):
-            L.append("  L2/L3     : 仅 L2 关联，L3 无 IP（DHCP 故障实锤）")
+            L.append("  L2/L3     : 仅 L2 关联，L3 暂未查到 IP（疑似 L2/L3 分离，需复核 DHCP/认证）")
         if o.get("collect_host"):
             L.append("  下一步采集: collect.py --host %s --ap %s ... --victim-mac %s"
                      % (o["collect_host"], o["ap_name"], o["mac"]))
@@ -490,7 +496,8 @@ def main():
     ap.add_argument("--password", required=True)
     ap.add_argument("--mac", required=True)
     ap.add_argument("--port", type=int, default=None)
-    ap.add_argument("--timeout", type=float, default=40.0)
+    ap.add_argument("--timeout", type=float, default=30.0)
+    ap.add_argument("--verify-tls", action="store_true", default=False)
     ap.add_argument("--outdir", default="", help="原始响应落盘目录(可选)")
     ap.add_argument("--json", default="", help="定位结果 JSON 输出路径")
     a = ap.parse_args()
@@ -498,7 +505,8 @@ def main():
     if a.outdir:
         os.makedirs(a.outdir, exist_ok=True)
     o = locate(hosts, a.user, a.password, a.mac, port=a.port,
-               timeout=a.timeout, outdir=a.outdir or None)
+               timeout=a.timeout, outdir=a.outdir or None,
+               verify_tls=a.verify_tls)
     print(render(o))
     if a.json:
         with open(a.json, "w", encoding="utf-8") as f:

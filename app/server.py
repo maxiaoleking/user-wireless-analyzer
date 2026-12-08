@@ -34,7 +34,7 @@ import analyze as analyze_mod
 import report as report_mod
 
 APP_NAME = "AirtimeAnalyzer"
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 
 
 def default_data_dir():
@@ -115,7 +115,7 @@ def public_meta(t):
     m = {k: t.get(k) for k in (
         "id", "created", "mac", "ap_name", "hosts", "user", "phase", "step_text",
         "verdict", "bssid", "essid", "collect_host", "user_host",
-        "rounds", "interval", "max_stations", "auto_focus", "error",
+        "rounds", "interval", "max_stations", "auto_focus", "verify_tls", "error",
         "started", "finished", "attribution", "primary_layer", "headline")}
     m["has_raw"] = os.path.exists(os.path.join(t["dir"], "collect_run.json"))
     m["has_offline"] = os.path.exists(os.path.join(t["dir"], "offline_evidence.json"))
@@ -169,7 +169,8 @@ def load_history():
         TASKS[tid] = t
 
 
-def new_task(mac, ap_name, hosts, user, password, rounds, interval, auto_focus):
+def new_task(mac, ap_name, hosts, user, password, rounds, interval, auto_focus,
+             verify_tls=False):
     tid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     d = os.path.join(RUNS_DIR, tid)
     os.makedirs(d, exist_ok=True)
@@ -179,7 +180,8 @@ def new_task(mac, ap_name, hosts, user, password, rounds, interval, auto_focus):
          "verdict": None, "bssid": None, "essid": None,
          "collect_host": None, "user_host": None,
          "rounds": rounds, "interval": interval, "max_stations": 0,
-         "auto_focus": bool(auto_focus), "error": None, "attribution": None,
+         "auto_focus": bool(auto_focus), "verify_tls": bool(verify_tls),
+         "error": None, "attribution": None,
          "primary_layer": None, "headline": None,
          "started": time.strftime("%Y-%m-%d %H:%M:%S"), "finished": None,
          "log": [], "locate_result": None, "rounds_done": 0, "elapsed": 0.0,
@@ -216,10 +218,11 @@ def _do_ap_collect(t, collect_host, ap_name, victim_mac="", user_host="", max_st
     try:
         a = SimpleNamespace(
             host=collect_host, user=t["user"], password=t["password"],
-            port=None, timeout=30.0, ap=ap_name, radios="",
-            rounds=t["rounds"], interval=t["interval"], tag="run",
-            outdir=t["dir"], no_station=False, strict=False,
-            max_stations=max_st, victim_mac=victim_mac, user_host=user_host)
+            port=None, timeout=30.0, verify_tls=bool(t.get("verify_tls")),
+            ap=ap_name, radios="", rounds=t["rounds"], interval=t["interval"],
+            tag="run", outdir=t["dir"], no_station=False, no_ping=False,
+            strict=False, max_stations=max_st, victim_mac=victim_mac,
+            user_host=user_host)
         rc = collect_mod.cmd_collect(
             a, logger=cap, cancel_event=cancel_ev,
             events_fn=lambda: t.get("events") or [],
@@ -250,13 +253,14 @@ def run_full_pipeline(t):
         mac = t.get("mac") or ""
         user_ap = t.get("ap_name") or ""
 
+        vtls = bool(t.get("verify_tls"))
         # ---- 分支 1: 仅填 AP 名称 ----
         if not mac:
             set_phase(t, "locating", step_text="查找 AP 归属控制器")
             tlog(t, "一键全量取证(AP 体检): AP=%s hosts=%s" % (user_ap, ",".join(t["hosts"])))
             chost, db = locate_mod.resolve_ap_host(
                 t["hosts"], t["user"], t["password"], user_ap,
-                timeout=25.0, logger=lambda msg: tlog(t, msg))
+                timeout=30.0, logger=lambda msg: tlog(t, msg), verify_tls=vtls)
             if not chost:
                 set_phase(t, "not_found", error="所有给定 AC 的 ap database 中均未找到 AP %s" % user_ap)
                 return
@@ -282,7 +286,8 @@ def run_full_pipeline(t):
         os.makedirs(lraw, exist_ok=True)
         loc = locate_mod.locate(
             t["hosts"], t["user"], t["password"], mac,
-            timeout=25.0, outdir=lraw, logger=lambda msg: tlog(t, msg))
+            timeout=30.0, outdir=lraw, logger=lambda msg: tlog(t, msg),
+            verify_tls=vtls)
         t["locate_result"] = loc
         with open(os.path.join(t["dir"], "locate.json"), "w", encoding="utf-8") as f:
             json.dump(loc, f, ensure_ascii=False, indent=1)
@@ -328,7 +333,7 @@ def run_full_pipeline(t):
             tlog(t, "终端当前不在线，自动跨 AC 拉取 trail-info / auth-tracebuf / 黑名单…")
             oe = locate_mod.offline_evidence(
                 t["hosts"], t["user"], t["password"], mac,
-                timeout=25.0, logger=lambda msg: tlog(t, msg))
+                timeout=30.0, logger=lambda msg: tlog(t, msg), verify_tls=vtls)
             with open(os.path.join(t["dir"], "offline_evidence.json"), "w", encoding="utf-8") as f:
                 json.dump(oe, f, ensure_ascii=False, indent=1)
 
@@ -345,7 +350,7 @@ def run_full_pipeline(t):
             if target_ap:
                 chost, _ = locate_mod.resolve_ap_host(
                     t["hosts"], t["user"], t["password"], target_ap,
-                    timeout=25.0, logger=lambda msg: tlog(t, msg))
+                    timeout=30.0, logger=lambda msg: tlog(t, msg), verify_tls=vtls)
                 if chost:
                     t.update(ap_name=target_ap, collect_host=chost)
                     set_phase(t, "collecting", step_text="补采历史关联 AP (%s) 空口基线" % target_ap)
@@ -378,6 +383,8 @@ def run_full_pipeline(t):
         tlog(t, "任务异常: %s: %s" % (type(e).__name__, str(e)[:300]))
         tlog(t, traceback.format_exc(limit=3))
         set_phase(t, "failed", error="%s: %s" % (type(e).__name__, str(e)[:300]))
+    finally:
+        t["password"] = None
 
 
 def run_reanalyze(t):
@@ -540,6 +547,7 @@ class Handler(BaseHTTPRequestHandler):
             user = (body.get("user") or "").strip()
             password = body.get("password") or ""
             auto_focus = body.get("auto_focus", True)
+            verify_tls = bool(body.get("verify_tls", False))
             if not mac and not ap_name:
                 return self._send(400, {"error": "请至少填写「故障终端 MAC」或「目标 AP 名称」之一"})
             if mac and not MAC_RE.match(mac):
@@ -564,7 +572,8 @@ class Handler(BaseHTTPRequestHandler):
                 err = busy_error()
                 if err:
                     return self._send(409, {"error": err})
-                t = new_task(mac, ap_name, hosts, user, password, rounds, interval, auto_focus)
+                t = new_task(mac, ap_name, hosts, user, password, rounds, interval, auto_focus,
+                             verify_tls=verify_tls)
                 ACTIVE["id"] = t["id"]
             start_thread(run_full_pipeline, t)
             return self._send(200, {"id": t["id"]})

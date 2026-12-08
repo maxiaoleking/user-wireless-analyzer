@@ -1,9 +1,9 @@
-# 空口归因 v3.0.0 · Windows 10/11 安装脚本 (无需管理员权限)
+# 空口归因 v3.1.0 · Windows 10/11 安装脚本 (无需管理员权限)
 $ErrorActionPreference = "Stop"
 $Src = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Dest = Join-Path $env:LOCALAPPDATA "Programs\AirtimeAnalyzer"
 
-Write-Host "正在安装 空口归因 v3.0.0 到: $Dest ..." -ForegroundColor Cyan
+Write-Host "正在安装 空口归因 v3.1.0 到: $Dest ..." -ForegroundColor Cyan
 if (Test-Path $Dest) {
     Remove-Item -Recurse -Force $Dest
 }
