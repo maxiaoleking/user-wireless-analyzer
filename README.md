@@ -1,4 +1,4 @@
-# Aruba 无线全栈 6 维专家因果取证工具链（user-wireless-analyzer v4.0.0）
+# Aruba 无线全栈 6 维专家因果取证工具链（user-wireless-analyzer v4.0.1）
 
 面向 Aruba AOS 8.x 控制器（无需 MM 地址）的**纯只读**无线故障取证与 **ACMX 专家级 6 维因果归因**工具链（CLI + macOS / Windows 10 桌面 App）。对齐 HPE ArubaOS 8 官方架构、IEEE 802.11 物理层机制与 TAC 升级排障实战，精准回答：
 
@@ -28,6 +28,22 @@
    - 深度解码 `auth-tracebuf`、`user-table mac log`、`trail-info Alerts/Deauth`、`client-match history` 内容（精准区分 WPA2/3 密码/MIC 错、802.1X EAP 超时、RADIUS `Access-Reject`、802.11w PMF 不兼容、DHCP 超时告警）。
    - 内置**因果链优先级图（Causal Graph）**：例如“弱信号粘滞 (`SNR<=15dB`) → 重传爆表 → 触发 AP Kickout/Deauth”自动将根因归位至射频覆盖粘滞而非认证故障；“滞留 `logon` 门户角色 → 触发会话 `D/R`”自动归位至 Captive Portal 待登录而非防火墙配错；并自动输出 `P0/P1/P2` ArubaOS 8 可执行排障与优化处方。
 
+## v4.0.1 真机联调追修（P0 × 4 / P1 × 9 / P2 × 4 全部修复）
+
+> 修复原则：**只提取对因果定界有决定性作用的信号，拒绝堆砌采集数据**。完整审计单见 [缺陷清单.md](缺陷清单.md)，逐条改动与前后实测对照见 [FIX_NOTES.md](FIX_NOTES.md)。
+
+| 级别 | 修复要点（全部已在 AOS 8.13 现场报文 + 34 项回归验证） |
+| :--- | :--- |
+| **P0-1** | **拆分 `Rx PHY Events` 与真实错帧**：`phy_err_per_s` 只计 `CRC/FCS/PLCP/PHY Err`（2.4G 由虚高 `540.5/s` 修正为 **`22.3/s`**），新增 `rx_err_ratio_pct` 与独立 `phy_events_per_s`，不再污染非 Wi-Fi L1 干扰判定 |
+| **P0-2** | **接入 8.13 硬件 CCA 三分法**（`our bss / other bss / interference`），解锁 `n_strong == 0` 逻辑死锁——干扰占比 ≥20% 即可独立判 `NON_WIFI_L1`；`CCA our_bss ≥15%` 且数据空口极低时精准识别多 VAP 管理帧空口税 `SSID_BLOAT` |
+| **P0-3** | **消除无终端时的虚假 `OK（已排除）`**：未指定 `victim_mac` 时 `ACCESS` 判 `UNKNOWN`；`POLICY_UPSTREAM` 仅在 `datapath session` / `role_rights` 实采到时才可声明“无 ACL 拦截/无限速” |
+| **P0-4** | **解析 `system-status` 四张高因果结构化表**：有线口降速 `low_eth_speed`、PoE 受限供电（`POE-AF` / `LLDP 0.0W`）、GRE MTU 外层分片（`1500` 通而 `1578/1598` 全丢）、AP CPU 峰值 |
+| **P1** | 处方按 `band` 分流（2.4G 给 1/6/11 + 禁 40MHz + Band Steering，5G 才谈 DFS）· 所有 ISSUE 分支置信度收敛（缺失维度 ≥2 自动降 `MEDIUM`）· 无终端时 AIRTIME 显式标注频段并附另一射频健康对照 · ARM 历史真调频（排除 `Old=0` 开机与功率事件、近 15 分钟窗）· `SystemExit` → `ValueError` 防 App 任务槽死锁 · App 默认 `max_stations=15` · AP 名支持 UTF-8/括号并自动安全加引号 · 黑名单探针失败记 `unknown` · 首轮单次 `radio-summary`（`NF/U/I`、`TD/TM/TC`）交叉校验 |
+| **P2** | MCS 总计行 `reported_total` / `sum_mismatch` 完整性校验 · Excel 公式注入（`= + - @ \t \r` 前缀转义）· 拆分 `ArubaCommandError` 与 `ArubaAuthError`（仅 401/403 触发重登） |
+| **真机追修** | 过滤 2×2 AP 未装配天线链的 `92` 哨兵值（消除“42dB 极化不均”假告警）· 轻载周期性 DTIM 省电消歧（0% 丢包 + P95 25–220ms 判为休眠缓冲）· Windows 防火墙禁 ICMP 时自动切 TCP SYN/RST 探测测真实 L3 RTT · 报告降噪（正常漫游/`STA has left` 不再标红）· 活跃下载场景因果优先级收口（微突发降 `WARN`，不压制上游 DNS 黑洞） |
+
+**验证基线**：`python3 tests/test_regression.py` → **34 项通过（1 项真机数据集回放用例在无 `raw/` 时自动 skip）**；现场复跑主结论由虚假 `HIGH / 空口与频谱层异常（CCI）` 收敛为 **`[2.4GHz r1 ch11] CCI（另有 4/6 维证据缺失未核验）` / `MEDIUM`**。
+
 ## 目录结构
 
 | 文件 | 作用 |
@@ -35,19 +51,21 @@
 | `aruba_ro.py` | Aruba REST **只读**客户端与 `ArubaSessionPool` 多 AC 会话复用池：4343/443 自适应、`^show\s+` 代码级白名单、长采样会话过期自动续期 |
 | `locate.py` | **Cluster 全节点自动发现 + UAC/AAC 双平面分离定位 + Bridge/Tunnel 转发模式感知 + 多 AC 离线历史取证** |
 | `collect.py` | **UAC+S-UAC+AAC 全栈数据链只读采集器**：并发双路 Ping、双向 Tx/Rx MCS & 双 SNR、A-MPDU 聚合率与多天线链 `CTL0..3` SNR、频谱底噪/PHY 错帧/RTS 隐藏节点统计、双向五元组 Datapath 会话精确列宽解析与噪音剥离、`aaa cluster essid`、`user-table standby`、`datapath cluster/tunnel heartbeat`、`arm history` & `arm rf-summary`、`bss-config` & `bss-stats`、`ap association (phy vs phy_cap)`、`datapath user`、`arp` |
-| `analyze.py` | **v4.0.0 6 维因果归因引擎**：链路预算对称性、终端网卡能力 vs VAP 特性对账、Cluster 主备锚点与心跳审计、采样前 15 分钟掉线回溯、DTIM 省电延迟消歧、频谱四象限细分、认证流水语义解码、卡顿打点闭环验证、因果链消歧与 Aruba 专家处方生成 |
+| `analyze.py` | **v4.0.1 6 维因果归因引擎**：链路预算对称性、终端网卡能力 vs VAP 特性对账、Cluster 主备锚点与心跳审计、采样前 15 分钟掉线回溯、DTIM 省电延迟消歧、频谱四象限细分、认证流水语义解码、卡顿打点闭环验证、因果链消歧与 Aruba 专家处方生成 |
 | `report.py` | 交付物生成：多 sheet Excel（优先 `openpyxl`，**无第三方库时自动回退纯标准库 OpenXML `.xlsx` 引擎**）+ Aruba Central 浅色风格单文件自包含 HTML（含因果链、处方表与上下行双 MCS 图） |
 | `app/` | macOS / Windows 桌面与 Web 工作台（`server.py` 支持实时取证与 **`/api/import` 离线 JSON 一键导入复盘**） |
-| `tests/` | `test_regression.py`：28 项安全边界、AOS 8.13 大集群真机报文结构、射频物理、DTIM 省电消歧、双向会话黑洞、Cluster 双平面与因果链回归测试 |
+| `tests/` | `test_regression.py`：34 项安全边界、AOS 8.13 大集群真机报文结构、射频物理、DTIM 省电消歧、双向会话黑洞、Cluster 双平面与因果链回归测试 |
+| `缺陷清单.md` | **P0 ×4 / P1 ×9 / P2 ×4 全量缺陷审计单**（真机校验 + 802.11/AOS8 专家复核，含位置、现状证据、专家修正与修复方案） |
+| `FIX_NOTES.md` | **v4.0.1 逐条修复说明与修复前后实测对照**（PHY Events 拆分、CCA 三分法、四张 system-status 表、真机追修复盘） |
 
 Python 依赖：**100% 纯标准库即可完整运行（含 `.xlsx` 与 `.html` 导出）**；若安装 `openpyxl` 则自动启用增强表格样式。
 
 ## 桌面 App 快速使用（推荐）
 
 1. 启动 App：`open app/build/空口归因.app`（或本地调试：`python3 app/server.py --port 8765`）。
-   Windows：解压 `空口归因-4.0.0-Win10-x64.zip` 后双击 `空口归因.exe`（或 `启动空口归因.vbs`）。
+   Windows：解压 `空口归因-4.0.1-Win10-x64.zip` 后双击 `空口归因.exe`（或 `启动空口归因.vbs`）。
 2. **现场实时取证**：填写「故障终端 MAC」和/或「指定 AP 名称」、任一或全部 AC IP、只读账号密码，点击**「开始一键 6 维因果取证」**。
-3. **离线 JSON 导入复盘**：在新建页点击**「选择 JSON 文件导入分析…」**，无需连接控制器即可对异地采集的 `collect_*.json` / `offline_evidence.json` 运行 v4.0.0 因果分析并导出 Excel / HTML 报告。
+3. **离线 JSON 导入复盘**：在新建页点击**「选择 JSON 文件导入分析…」**，无需连接控制器即可对异地采集的 `collect_*.json` / `offline_evidence.json` 运行 v4.0.1 因果分析并导出 Excel / HTML 报告。
 4. 采集中可随时点击**「★ 标记此刻游戏卡顿」**做打点闭环验证（引擎自动判定该瞬间是命中空口微突发/丢包还是实证排除无线侧）。
 
 ## CLI 快速开始

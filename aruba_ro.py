@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ArubaOS 8.x REST 只读客户端与会话复用池（v4.0.0，通用，不硬编码任何设备常量）。
+"""ArubaOS 8.x REST 只读客户端与会话复用池（v4.0.1，通用，不硬编码任何设备常量）。
 
 实测铁律（Aruba7008 / 72xx / 90xx / VMC · AOS 8.6–8.12 LSR）:
   * 管理 REST 在 4343; 443 只是 Apache 302 跳转 -> 必须端口自适应
@@ -37,19 +37,26 @@ _SSL_CTX_STRICT = ssl.create_default_context()
 
 DEFAULT_PORTS = (4343, 443)
 
-_SHOW_CMD_RE = re.compile(r"^show\s+[A-Za-z0-9_.:/@\-\s]+$")
-_CLI_ARG_RE = re.compile(r"^[A-Za-z0-9_.:/@\-]+$")
+_SHOW_CMD_RE = re.compile(r'^show\s+(?:[^\s;|&`\$\r\n<>\'"]+|"[^;|&`\$\r\n<>\'"]+")(?:\s+(?:[^\s;|&`\$\r\n<>\'"]+|"[^;|&`\$\r\n<>\'"]+"))*$', re.UNICODE)
+_CLI_ARG_RE = re.compile(r"^[\w.:/@\-\(\)\[\]+]+$", re.UNICODE)
+_CLI_ARG_SPACE_RE = re.compile(r"^[\w.:/@\-\(\)\[\]+ ]+$", re.UNICODE)
 _FORBIDDEN_CHARS = (";", "|", "&", "\n", "\r", "`", "$", ">", "<", "\"", "'")
+_FORBIDDEN_CMD_CHARS = (";", "|", "&", "\n", "\r", "`", "$", ">", "<", "'")
+_AUTH_ERR_RE = re.compile(
+    r"auth|unauth|login|session|token|csrf|uidaruba|expired|invalid\s+cred|permission|forbidden|401|403",
+    re.I,
+)
 
 
 def validate_readonly_cmd(command):
-    """代码级只读白名单校验: 仅放行单条 show 命令, 禁止配置命令与任何注入字符。"""
+    """代码级只读白名单校验: 仅放行单条 show 命令, 禁止配置命令与任何注入字符。
+    允许 UTF-8 字符及成对双引号包裹的含空格参数（如 AP 名称）。"""
     if not isinstance(command, str):
         raise ArubaError("命令类型非法: %r" % (type(command),))
     cmd = command.strip()
     if not cmd:
         raise ArubaError("空命令被拒绝")
-    for ch in _FORBIDDEN_CHARS:
+    for ch in _FORBIDDEN_CMD_CHARS:
         if ch in cmd:
             raise ArubaError("只读安全拦截: 命令含禁止字符 %r -> %s" % (ch, cmd[:80]))
     if not _SHOW_CMD_RE.match(cmd):
@@ -57,16 +64,21 @@ def validate_readonly_cmd(command):
     return cmd
 
 
-def validate_cli_arg(value, label="参数"):
-    """校验拼接进 show 命令的动态参数 (AP名/Role/Profile/MAC/IP), 阻断空格与注入字符。"""
+def validate_cli_arg(value, label="参数", allow_space=False):
+    """校验拼接进 show 命令的动态参数 (AP名/Role/Profile/MAC/IP)。
+    放行 UTF-8（如中文）与括号；阻断注入字符。allow_space=True 时含空格参数自动以 ArubaOS 合法双引号包裹。"""
     if not isinstance(value, str) or not value.strip():
         raise ArubaError("%s 不能为空" % label)
     v = value.strip()
     for ch in _FORBIDDEN_CHARS:
         if ch in v:
             raise ArubaError("%s 含非法字符 %r: %r" % (label, ch, v[:60]))
+    if allow_space and " " in v:
+        if not _CLI_ARG_SPACE_RE.match(v):
+            raise ArubaError("%s 格式非法: %r" % (label, v[:60]))
+        return '"%s"' % v
     if not _CLI_ARG_RE.match(v):
-        raise ArubaError("%s 格式非法(仅允许字母/数字/_.:/@-): %r" % (label, v[:60]))
+        raise ArubaError("%s 格式非法(含不允许的字符或空格): %r" % (label, v[:60]))
     return v
 
 
@@ -76,6 +88,10 @@ class ArubaError(RuntimeError):
 
 class ArubaAuthError(ArubaError):
     pass
+
+
+class ArubaCommandError(ArubaError):
+    """控制器返回非认证类命令执行错误（如语法不支持、参数无效或 HTTP 4xx/5xx 非 401/403）。"""
 
 
 class EmptyResponse(ArubaError):
@@ -315,11 +331,17 @@ class ArubaClient(object):
                 code = resp.getcode()
                 b = resp.read()
         except urllib.error.HTTPError as e:
-            raise ArubaAuthError("HTTP %s: %s" % (
-                e.code, e.read().decode("utf-8", "replace")[:300]))
+            body = e.read().decode("utf-8", "replace")[:300]
+            msg = "HTTP %s: %s" % (e.code, body)
+            if e.code in (401, 403):
+                raise ArubaAuthError(msg)
+            raise ArubaCommandError(msg)
         ms = (time.time() - t0) * 1000
         if code != 200:
-            raise ArubaAuthError("HTTP %s: %s" % (code, b[:300]))
+            msg = "HTTP %s: %s" % (code, b[:300])
+            if code in (401, 403):
+                raise ArubaAuthError(msg)
+            raise ArubaCommandError(msg)
         if not b.strip():
             raise EmptyResponse("0 字节响应: %s" % command)
         try:
@@ -327,9 +349,12 @@ class ArubaClient(object):
         except ValueError:
             raise ArubaError("响应非 JSON: %s" % b[:300])
         if "_global_result" in obj and "Error" in obj.get("_global_result", {}):
-            raise ArubaAuthError(str(obj["_global_result"])[:400])
+            err_txt = str(obj["_global_result"])[:400]
+            if _AUTH_ERR_RE.search(err_txt):
+                raise ArubaAuthError(err_txt)
+            raise ArubaCommandError(err_txt)
         if "Error" in obj:
-            raise ArubaError(str(obj["Error"])[:400])
+            raise ArubaCommandError(str(obj["Error"])[:400])
         return Result(command, b, obj, ms)
 
     def _exec_with_csrf_policy(self, command):

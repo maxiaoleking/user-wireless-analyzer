@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""AP 空口占用与 ArubaOS 8 全栈 6 维专家级只读取证采集器（v4.0.0）。
+"""AP 空口占用与 ArubaOS 8 全栈 6 维专家级只读取证采集器（v4.0.1）。
 
 v4.0.0 Aruba ACMX / TAC 专家级升级（100% 只读 `show` 命令，零配置下发，单条不支持自动降级绝不阻塞）:
   * UAC / AAC 双平面持久会话采集: 用户表、Datapath 会话/用户表、ARP、Role 权限、AAA 状态直连 UAC 采集；
@@ -125,7 +125,7 @@ def _local_utc_offset_s():
 
 
 # ---------------------------------------------------------------------------
-# Opportunistic AC 只读辅助探测（v4.0.0 全栈补齐，绝不阻塞主流程）
+# Opportunistic AC 只读辅助探测（v4.0.1 全栈补齐，绝不阻塞主流程）
 # ---------------------------------------------------------------------------
 def _parse_aruba_clock(text):
     """解析 `show clock` 墙钟为与机器时区无关的伪 UTC 秒与本地 mktime 秒。"""
@@ -263,8 +263,32 @@ def _ping_stats(vals):
             "max_ms": round(s[-1], 2), "jitter_ms": jitter}
 
 
+def _tcp_rtt_once(target_ip, ports=(445, 135, 3389, 5353, 80, 443), timeout_s=0.35):
+    """Windows 防火墙禁 ICMP 时的无特权 TCP SYN 兜底探测：无论收到 SYN-ACK 还是 RST(ECONNREFUSED) 均可得真实 L3 RTT。"""
+    import errno
+    import socket
+    for port in ports:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(timeout_s)
+        t0 = time.time()
+        try:
+            err = s.connect_ex((target_ip, port))
+            rtt = round((time.time() - t0) * 1000.0, 2)
+            if err == 0 or err in (errno.ECONNREFUSED, 61, 111, 10061):
+                return rtt, port
+        except Exception:
+            pass
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
+    return None, None
+
+
 class PingMonitor(object):
-    """采样窗口内后台双路并发 Ping 探针: AC(有线基线) vs 终端 IP(端到端延迟/抖动/突发连丢)。"""
+    """采样窗口内后台双路并发 Ping 探针: AC(有线基线) vs 终端 IP(端到端延迟/抖动/突发连丢)。
+    当终端禁 ICMP (如 Windows 防火墙) 时自动尝试轻量 TCP SYN/RST 兜底测 RTT。"""
 
     def __init__(self, ac_host, victim_ip=None, interval=2.0):
         self.ac_host = ac_host if (ac_host and IPV4_RE.match(str(ac_host))) else None
@@ -273,6 +297,9 @@ class PingMonitor(object):
         self._stop = threading.Event()
         self._thread = None
         self.samples = []
+        self._icmp_consec_miss = 0
+        self._tcp_port = None
+        self.client_probe_mode = "icmp"
 
     def start(self):
         if not self.ac_host and not self.victim_ip:
@@ -280,15 +307,33 @@ class PingMonitor(object):
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
+    def _probe_client_once(self):
+        if self._tcp_port is not None:
+            rtt, _ = _tcp_rtt_once(self.victim_ip, ports=(self._tcp_port,), timeout_s=0.8)
+            return rtt
+        rtt = _ping_once(self.victim_ip)
+        if rtt is not None:
+            self._icmp_consec_miss = 0
+            return rtt
+        self._icmp_consec_miss += 1
+        # 连续 2 次 ICMP 无响应时探测一次常见 TCP 端口（若对端回 SYN-ACK 或 RST 即切换 TCP RTT 兜底）
+        if self._icmp_consec_miss == 2:
+            trtt, tport = _tcp_rtt_once(self.victim_ip)
+            if trtt is not None:
+                self._tcp_port = tport
+                self.client_probe_mode = "tcp"
+                return trtt
+        return None
+
     def _run(self):
         while not self._stop.is_set():
             t0 = time.time()
             res = {"ac": None, "cli": None}
             t_ac, t_cli = None, None
             if self.ac_host and self.victim_ip:
-                # 并发发出两路 ICMP，消除串行超时导致的 1s 采样时间偏移
+                # 并发发出两路探测，消除串行超时导致的 1s 采样时间偏移
                 t_ac = threading.Thread(target=lambda: res.__setitem__("ac", _ping_once(self.ac_host)), daemon=True)
-                t_cli = threading.Thread(target=lambda: res.__setitem__("cli", _ping_once(self.victim_ip)), daemon=True)
+                t_cli = threading.Thread(target=lambda: res.__setitem__("cli", self._probe_client_once()), daemon=True)
                 t_ac.start()
                 t_cli.start()
                 t_ac.join(timeout=2.6)
@@ -296,7 +341,7 @@ class PingMonitor(object):
             elif self.ac_host:
                 res["ac"] = _ping_once(self.ac_host)
             elif self.victim_ip:
-                res["cli"] = _ping_once(self.victim_ip)
+                res["cli"] = self._probe_client_once()
             self.samples.append({
                 "ts": round(time.time(), 2),
                 "iso": time.strftime("%H:%M:%S"),
@@ -330,6 +375,8 @@ class PingMonitor(object):
         return {
             "available": True, "ac_host": self.ac_host, "victim_ip": self.victim_ip,
             "ac": ac_s, "client": cli_s, "icmp_blocked": icmp_blocked,
+            "client_probe_mode": self.client_probe_mode,
+            "tcp_fallback_port": self._tcp_port,
             "wifi_delta_min_ms": delta_min,
             "wifi_delta_avg_ms": delta_avg, "wifi_delta_p95_ms": delta_p95,
             "samples": self.samples[-150:],
@@ -708,20 +755,97 @@ def probe_datapath_user_and_arp(client, ip=None, mac=None):
 
 
 def probe_ap_arm_history(client, ap):
-    """无需 MM，直接从控制器提取该 AP 的 ARM/AirMatch 本地信道与功率调整历史（含 Radar/Noise/Interference 原因）。"""
+    """无需 MM，直接从控制器提取该 AP 的 ARM/AirMatch 本地信道与功率调整历史（含 Radar/Noise/Interference 原因）。
+    仅将真实的信道变更（Old Channel != New Channel 且排除 Old=0 开机初始化）归入 channel_events。"""
     try:
-        safe_ap = validate_cli_arg(ap, "AP名称")
+        safe_ap = validate_cli_arg(ap, "AP名称", allow_space=True)
         r = client.run("show ap arm history ap-name %s" % safe_ap)
     except EmptyResponse:
-        return {"host": client.host, "available": False, "rows": [], "note": "0 字节响应"}
+        return {"host": client.host, "available": False, "rows": [], "channel_events": [],
+                "power_events": [], "note": "0 字节响应"}
     except ArubaError as e:
-        return {"host": client.host, "available": False, "rows": [], "error": str(e)[:160]}
+        return {"host": client.host, "available": False, "rows": [], "channel_events": [],
+                "power_events": [], "error": str(e)[:160]}
     rows = _all_rows(r)
     lines = r.text_lines()
-    chan_events = [x for x in rows
-                   if re.search(r"radar|interfer|noise|err|chan", json.dumps(x, ensure_ascii=False), re.I)]
+    chan_events = []
+    power_events = []
+    for x in rows:
+        if not isinstance(x, dict):
+            continue
+        old_ch = str(x.get("Old Channel") or x.get("Old Ch") or "").strip()
+        new_ch = str(x.get("New Channel") or x.get("New Ch") or "").strip()
+        old_pw = str(x.get("Old Power") or "").strip()
+        new_pw = str(x.get("New Power") or "").strip()
+        reason = str(x.get("Reason") or "").strip()
+        # 排除 Old Channel == "0" 或空值（AP 启动初始分配 Random）
+        if old_ch and new_ch and old_ch != "0" and old_ch != new_ch:
+            chan_events.append(x)
+        elif old_pw and new_pw and old_pw != "0" and old_pw != new_pw:
+            power_events.append(x)
+        elif not old_ch and not new_ch and re.search(r"radar|interfer|noise|err", reason, re.I):
+            chan_events.append(x)
     return {"host": client.host, "available": True, "total": len(rows),
-            "rows": rows[:25], "channel_events": chan_events[:15], "lines": lines[:20]}
+            "rows": rows[:25], "channel_events": chan_events[:15],
+            "power_events": power_events[:15], "lines": lines[:20]}
+
+
+def probe_radio_summary(client, ap):
+    """轻量单次查询 `show ap radio-summary`，提取目标 AP 各射频的 NF/U/I 与 TD/TM/TC（Data/Mgmt/Ctrl 帧空口占比），
+    作为管理帧空口税交叉验证与 radio-stats advanced 键名漂移时的低开销兜底。"""
+    try:
+        r = client.run("show ap radio-summary")
+    except EmptyResponse:
+        return {"host": client.host, "available": False, "radios": [], "note": "0 字节响应"}
+    except ArubaError as e:
+        return {"host": client.host, "available": False, "radios": [], "error": str(e)[:160]}
+    ap_l = (ap or "").strip().lower()
+    matched = []
+    for row in _all_rows(r):
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("Name") or row.get("AP Name") or "").strip()
+        if ap_l and name.lower() != ap_l:
+            continue
+        band = str(row.get("Band") or "").strip()
+        mode = str(row.get("Mode") or "").strip()
+        nf_u_i = str(row.get("NF/U/I") or "").strip()
+        nf, util, intf = None, None, None
+        parts = [p.strip() for p in nf_u_i.split("/")]
+        if len(parts) >= 3:
+            try:
+                nf = -abs(int(parts[0]))
+            except ValueError:
+                pass
+            try:
+                util = int(parts[1])
+            except ValueError:
+                pass
+            try:
+                intf = int(parts[2])
+            except ValueError:
+                pass
+
+        def _parse_slots(val):
+            out = []
+            for p in str(val or "").split("/"):
+                p = p.strip()
+                if p.isdigit():
+                    out.append(int(p))
+            return out
+
+        td = _parse_slots(row.get("TD"))
+        tm = _parse_slots(row.get("TM"))
+        tc = _parse_slots(row.get("TC"))
+        matched.append({
+            "band": band, "mode": mode, "eirp_max": row.get("EIRP/MaxEIRP"),
+            "noise_floor": nf, "util_pct": util, "interference_pct": intf,
+            "td_slots": td, "tm_slots": tm, "tc_slots": tc,
+            "td_avg": round(sum(td) / len(td), 1) if td else None,
+            "tm_avg": round(sum(tm) / len(tm), 1) if tm else None,
+            "tc_avg": round(sum(tc) / len(tc), 1) if tc else None,
+        })
+    return {"host": client.host, "available": bool(matched), "radios": matched}
 
 
 def probe_client_match_history(client, mac):
@@ -844,7 +968,7 @@ def probe_ap_association(client, ap, mac):
     except ArubaError:
         pass
     try:
-        safe_ap = validate_cli_arg(ap, "AP名称")
+        safe_ap = validate_cli_arg(ap, "AP名称", allow_space=True)
         r2 = client.run("show ap association ap-name %s" % safe_ap)
         parsed2 = _build_assoc_result(r2)
         if parsed2:
@@ -858,7 +982,7 @@ def probe_ap_arm_rf_summary(client, ap):
     """提取 AP 侧 ARM 实时射频质量与信道干扰指数 (`show ap arm rf-summary ap-name <AP>`)：
     包含每个扫描信道的 `cov-idx`、`intf_idx` (干扰指数)、`noise`、`retry`、`phy-err` 与 `util(Qual)`。"""
     try:
-        safe_ap = validate_cli_arg(ap, "AP名称")
+        safe_ap = validate_cli_arg(ap, "AP名称", allow_space=True)
         r = client.run("show ap arm rf-summary ap-name %s" % safe_ap)
     except EmptyResponse:
         return {"host": client.host, "available": False, "note": "0 字节响应"}
@@ -878,7 +1002,7 @@ def probe_bss_config_and_stats(client, ap, bssid=None):
     """提取 AP VAP/BSSID 级 802.11k/r/w/WPA3/TWT/WMM/VLAN/MTU 配置 (`show ap debug bss-config`)
     以及目标 BSSID 专属二层帧丢包/重传计数器 (`show ap debug bss-stats bssid <BSSID>`)。"""
     out = {"host": client.host, "bss_config": {"available": False}, "bss_stats": {"available": False}}
-    safe_ap = validate_cli_arg(ap, "AP名称")
+    safe_ap = validate_cli_arg(ap, "AP名称", allow_space=True)
     try:
         rc = client.run("show ap debug bss-config ap-name %s" % safe_ap)
         crows = _ghost_filter(rc.table("Aruba AP Config Table", required=False)) or _all_rows(rc)
@@ -1201,7 +1325,7 @@ def probe_cluster_health(client, client_vlan=None, ap_ip=None, peer_uac_ip=None)
 def probe_ap_kickout_logs(client, ap, mac=None):
     """抓取 AP 侧客户端踢出日志 (ClientMatch / 弱信号 / 异常踢出)。"""
     try:
-        safe_ap = validate_cli_arg(ap, "AP名称")
+        safe_ap = validate_cli_arg(ap, "AP名称", allow_space=True)
         r = client.run("show ap debug client-kickout-logs ap-name %s" % safe_ap)
     except EmptyResponse:
         return {"host": client.host, "available": False, "rows": [], "note": "0 字节响应"}
@@ -1226,7 +1350,7 @@ RADAR_BANNER_RE = re.compile(
 def probe_ap_radar_logs(client, ap):
     """抓取 AP 侧 DFS 雷达避让日志（过滤空标题行，避免误报）。"""
     try:
-        safe_ap = validate_cli_arg(ap, "AP名称")
+        safe_ap = validate_cli_arg(ap, "AP名称", allow_space=True)
         r = client.run("show ap debug radar-logs ap-name %s" % safe_ap)
     except EmptyResponse:
         return {"host": client.host, "available": False, "rows": [], "note": "0 字节响应"}
@@ -1242,7 +1366,7 @@ def probe_ap_radar_logs(client, ap):
 def probe_ap_assoc_failures(client, ap, mac=None):
     """抓取 AP 侧 802.11 关联失败原因表。"""
     try:
-        safe_ap = validate_cli_arg(ap, "AP名称")
+        safe_ap = validate_cli_arg(ap, "AP名称", allow_space=True)
         r = client.run("show ap remote debug association-failure ap-name %s" % safe_ap)
     except EmptyResponse:
         return {"host": client.host, "available": False, "rows": [], "note": "0 字节响应"}
@@ -1258,7 +1382,7 @@ def probe_ap_assoc_failures(client, ap, mac=None):
 def probe_ap_gre_and_system(client, ap):
     """抓取 AP GRE 隧道丢包/心跳统计与系统状态（CPU 负载/内存占用/有线口协商速率）。"""
     out = {"host": client.host, "gre": {"available": False}, "system": {"available": False}}
-    safe_ap = validate_cli_arg(ap, "AP名称")
+    safe_ap = validate_cli_arg(ap, "AP名称", allow_space=True)
     try:
         r = client.run("show ap debug gre-tun-stats ap-name %s" % safe_ap)
         kv = r.kv()
@@ -1292,25 +1416,124 @@ def probe_ap_gre_and_system(client, ap):
         r2 = client.run("show ap debug system-status ap-name %s" % safe_ap)
         raw_txt = "\n".join(str(x) for x in (r2.legend or []) if x)
         kv2 = r2.kv()
-        low_link = bool(re.search(
-            r"(?:speed|eth\d|port|link|duplex)[^\n]{0,40}\b(?:10|100)\s*(?:Mb/s|Mbps)\b|\bhalf[- ]?duplex\b|\b(?:10|100)Mb/s\b",
-            raw_txt, re.I))
-        mem_pct, load_1m = None, None
-        mm = re.search(r"Mem:\s*(\d+)K\s+used,\s*(\d+)K\s+free", raw_txt, re.I)
-        if mm:
-            used_k, free_k = int(mm.group(1)), int(mm.group(2))
-            if used_k + free_k > 0:
-                mem_pct = round(used_k / (used_k + free_k) * 100.0, 1)
+        tabs2 = r2.tables or {}
+
+        # 1) 结构化表：Ethernet Duplex/Speed Settings（优先于文本正则，修复 8.13 low_eth_speed 漏检）
+        eth_speed_mbps, eth_duplex, eth_iface = None, None, None
+        low_link = False
+        for tname, trows in tabs2.items():
+            if "ethernet" in tname.lower() and "speed" in tname.lower():
+                for row in trows or []:
+                    if not isinstance(row, dict):
+                        continue
+                    sp_raw = str(row.get("Speed (Mbps)") or row.get("Speed") or "").strip()
+                    dp_raw = str(row.get("Duplex") or "").strip()
+                    ifc = str(row.get("Iface") or row.get("Interface") or "").strip()
+                    if sp_raw.isdigit():
+                        sp_val = int(sp_raw)
+                        if eth_speed_mbps is None or sp_val < eth_speed_mbps:
+                            eth_speed_mbps = sp_val
+                            eth_duplex = dp_raw or eth_duplex
+                            eth_iface = ifc or eth_iface
+                        if sp_val <= 100:
+                            low_link = True
+                    if dp_raw and "half" in dp_raw.lower():
+                        low_link = True
+        if not low_link and eth_speed_mbps is None:
+            low_link = bool(re.search(
+                r"(?:speed|eth\d|port|link|duplex)[^\n]{0,40}\b(?:10|100)\s*(?:Mb/s|Mbps)\b|\bhalf[- ]?duplex\b|\b(?:10|100)Mb/s\b",
+                raw_txt, re.I))
+
+        # 2) 结构化表：Power Status（识别 802.3af / IPM 受限供电，高密/Wi-Fi6 AP 降链与复位经典根因）
+        poe_supply, lldp_power, poe_restricted = None, None, False
+        for tname, trows in tabs2.items():
+            if "power status" in tname.lower():
+                for row in trows or []:
+                    if not isinstance(row, dict):
+                        continue
+                    item = str(row.get("Item") or "").strip().lower()
+                    val = str(row.get("Value") or "").strip().lstrip(":").strip()
+                    if "power supply" in item:
+                        poe_supply = val
+                    elif "lldp power" in item:
+                        lldp_power = val
+                    if re.search(r"poe[- ]?af|restricted|insufficient|ipm", val, re.I):
+                        poe_restricted = True
+
+        # 3) 结构化表：MTU Discovery（1500 成功但 1578/1598 失败 => GRE 外层分片风险）
+        mtu_rows = []
+        mtu_1500_ok, mtu_1578_ok, gre_mtu_frag_risk = None, None, False
+        for tname, trows in tabs2.items():
+            if "mtu discovery" in tname.lower():
+                for row in trows or []:
+                    if not isinstance(row, dict):
+                        continue
+                    ip_v = str(row.get("IP") or "").strip()
+                    if not ip_v:
+                        continue
+                    p1500 = str(row.get("1500:tx/rx") or "").strip()
+                    p1578 = str(row.get("1578/1598:tx/rx") or "").strip()
+                    mtu_rows.append({"ip": ip_v, "1500": p1500, "1578_1598": p1578})
+                    m1 = re.match(r"(\d+)/(\d+)", p1500)
+                    if m1 and int(m1.group(1)) > 0:
+                        ok1500 = int(m1.group(2)) > 0
+                        mtu_1500_ok = ok1500 if mtu_1500_ok is None else (mtu_1500_ok and ok1500)
+                    m2 = re.match(r"(\d+)/(\d+)", p1578)
+                    if m2 and int(m2.group(1)) > 0:
+                        ok1578 = int(m2.group(2)) > 0
+                        mtu_1578_ok = ok1578 if mtu_1578_ok is None else (mtu_1578_ok and ok1578)
+                        if not ok1578 and (mtu_1500_ok is not False):
+                            gre_mtu_frag_risk = True
+
+        # 4) 结构化表：CPU and Memory Usage & Peak CPU Util in the last one hour
+        cpu_util_pct, cpu_peak_pct, mem_pct, load_1m = None, None, None, None
+        for tname, trows in tabs2.items():
+            tl = tname.lower()
+            if tl == "cpu and memory usage" and trows:
+                first = trows[0] if isinstance(trows[0], dict) else {}
+                try:
+                    if first.get("CPU Util(%)") is not None:
+                        cpu_util_pct = float(str(first["CPU Util(%)"]).strip())
+                except ValueError:
+                    pass
+                try:
+                    if first.get("Memory Util(%)") is not None:
+                        mem_pct = float(str(first["Memory Util(%)"]).strip())
+                except ValueError:
+                    pass
+            elif "peak cpu util" in tl and trows:
+                first = trows[0] if isinstance(trows[0], dict) else {}
+                try:
+                    if first.get("CPU Util(%)") is not None:
+                        cpu_peak_pct = float(str(first["CPU Util(%)"]).strip())
+                except ValueError:
+                    pass
+
+        if mem_pct is None:
+            mm = re.search(r"Mem:\s*(\d+)K\s+used,\s*(\d+)K\s+free", raw_txt, re.I)
+            if mm:
+                used_k, free_k = int(mm.group(1)), int(mm.group(2))
+                if used_k + free_k > 0:
+                    mem_pct = round(used_k / (used_k + free_k) * 100.0, 1)
         lm = re.search(r"Load average:\s*([\d.]+)", raw_txt, re.I)
         if lm:
             try:
                 load_1m = float(lm.group(1))
             except ValueError:
                 pass
-        out["system"] = {"available": True, "kv": {k: v for k, v in kv2.items()
-                         if re.search(r"cpu|mem|load|eth|speed|duplex|err|drop|uptime|reboot|poe|power", k, re.I)},
-                         "low_eth_speed": low_link, "mem_used_pct": mem_pct,
-                         "load_1m": load_1m, "summary_lines": raw_txt.splitlines()[:35]}
+        out["system"] = {
+            "available": True,
+            "kv": {k: v for k, v in kv2.items()
+                   if re.search(r"cpu|mem|load|eth|speed|duplex|err|drop|uptime|reboot|poe|power", k, re.I)},
+            "low_eth_speed": low_link,
+            "eth_iface": eth_iface, "eth_speed_mbps": eth_speed_mbps, "eth_duplex": eth_duplex,
+            "poe_supply": poe_supply, "lldp_power": lldp_power, "poe_restricted": poe_restricted,
+            "mtu_discovery": mtu_rows[:6], "mtu_1500_ok": mtu_1500_ok,
+            "mtu_1578_ok": mtu_1578_ok, "gre_mtu_frag_risk": gre_mtu_frag_risk,
+            "cpu_util_pct": cpu_util_pct, "cpu_peak_pct": cpu_peak_pct,
+            "mem_used_pct": mem_pct, "load_1m": load_1m,
+            "summary_lines": raw_txt.splitlines()[:35],
+        }
     except ArubaError as e:
         out["system"] = {"available": False, "error": str(e)[:160]}
     return out
@@ -1320,25 +1543,25 @@ def probe_blacklist(client, mac=None):
     try:
         r = client.run("show ap blacklist-clients")
     except EmptyResponse:
-        return {"host": client.host, "available": False, "blacklisted": False,
-                "rows": [], "note": "0 字节响应(当前可能无黑名单项或命令不支持)"}
+        return {"host": client.host, "available": False, "unknown": True, "blacklisted": None,
+                "rows": [], "note": "0 字节响应(当前可能无黑名单项或命令不支持，未核验)"}
     except ArubaError as e:
-        return {"host": client.host, "available": False, "blacklisted": False,
+        return {"host": client.host, "available": False, "unknown": True, "blacklisted": None,
                 "error": str(e)[:200]}
     all_rows = _all_rows(r)
     if not mac:
-        return {"host": client.host, "available": True, "total": len(all_rows),
+        return {"host": client.host, "available": True, "unknown": False, "total": len(all_rows),
                 "rows": all_rows[:50]}
     mac_l = mac.lower()
     hits = [x for x in all_rows
             if mac_l in json.dumps(x, ensure_ascii=False).lower()]
-    return {"host": client.host, "available": True, "total": len(all_rows),
+    return {"host": client.host, "available": True, "unknown": False, "total": len(all_rows),
             "blacklisted": bool(hits), "rows": hits}
 
 
 def probe_ap_counters(client, ap):
     try:
-        safe_ap = validate_cli_arg(ap, "AP名称")
+        safe_ap = validate_cli_arg(ap, "AP名称", allow_space=True)
         r = client.run("show ap debug counters ap-name %s" % safe_ap)
     except EmptyResponse:
         return {"host": client.host, "available": False,
@@ -1650,7 +1873,7 @@ class Collector(object):
     def ap_by_name(self, ap, _allow_db_redirect=True):
         """单 AP 快速查询：优先尝试 `show ap active ap-name <AP>` (~50ms)，回退全表；
         若当前连接的是零客户端纯备机 S-AAC（active 表为空，但 ap database 显示 Status=Up 且 Switch IP 为主用 AAC），自动跳转主 AAC！"""
-        safe_ap = validate_cli_arg(ap, "AP名称")
+        safe_ap = validate_cli_arg(ap, "AP名称", allow_space=True)
         try:
             r = self.c.run("show ap active ap-name %s" % safe_ap)
             for x in r.table("Active AP Table", required=False):
@@ -1678,7 +1901,7 @@ class Collector(object):
         return None
 
     def bss_table(self, ap):
-        safe_ap = validate_cli_arg(ap, "AP名称")
+        safe_ap = validate_cli_arg(ap, "AP名称", allow_space=True)
         r = self.c.run("show ap bss-table ap-name %s" % safe_ap)
         rows = r.table("Aruba AP BSS Table")
         out = parse_bss_rows(rows, current_host=self.host)
@@ -1731,7 +1954,7 @@ class Collector(object):
         return self.ap_info, bss
 
     def client_table(self, ap, _allow_reroute=True):
-        safe_ap = validate_cli_arg(ap, "AP名称")
+        safe_ap = validate_cli_arg(ap, "AP名称", allow_space=True)
         cmd = "show ap debug client-table ap-name %s" % safe_ap
         try:
             r = self.c.run(cmd)
@@ -1805,7 +2028,7 @@ class Collector(object):
                 "elapsed_ms": r.elapsed_ms}
 
     def monitor_ap_list(self, ap):
-        safe_ap = validate_cli_arg(ap, "AP名称")
+        safe_ap = validate_cli_arg(ap, "AP名称", allow_space=True)
         r = self.c.run("show ap monitor ap-list ap-name %s" % safe_ap)
         rows = [x for x in r.table("Monitored AP Table")
                 if (x.get("bssid") or "").strip()]
@@ -1819,7 +2042,7 @@ class Collector(object):
         """终端侧全量只读证据: UAC(user mac / user log / datapath session / datapath user / arp / auth-tracebuf)
         + AAC(trail-info / mgmt-frames / association / client-match)。
         兼容 AOS 8.13 REST `show user mac` 省略顶层 Users 表而仅返回 `Association Table` + `... Stats` 的形态！"""
-        safe_ap = validate_cli_arg(ap, "AP名称")
+        safe_ap = validate_cli_arg(ap, "AP名称", allow_space=True)
         ev = {"mac": mac, "ts": time.time(),
               "iso": time.strftime("%Y-%m-%d %H:%M:%S"), "commands": {}}
         temp_uc = None
@@ -1965,7 +2188,7 @@ class Collector(object):
         return ev
 
     def radio_stats(self, ap, radio):
-        safe_ap = validate_cli_arg(ap, "AP名称")
+        safe_ap = validate_cli_arg(ap, "AP名称", allow_space=True)
         cmd = "show ap debug radio-stats ap-name %s radio %d advanced" % (safe_ap, int(radio))
         r = self.c.run(cmd)
         kv = r.kv()
@@ -2376,6 +2599,7 @@ def cmd_collect(a, logger=None, cancel_event=None, events_fn=None, extra_meta=No
         meta["ap_radar_logs"] = probe_ap_radar_logs(col.c, a.ap)
         meta["ap_arm_history"] = probe_ap_arm_history(col.c, a.ap)
         meta["ap_arm_rf_summary"] = probe_ap_arm_rf_summary(col.c, a.ap)
+        meta["radio_summary"] = probe_radio_summary(col.c, a.ap)
         meta["ap_bss_detail"] = probe_bss_config_and_stats(col.c, a.ap, bssid=ctx.get("bssid"))
         meta["ap_kickout_logs"] = probe_ap_kickout_logs(col.c, a.ap, vmac)
         meta["ap_assoc_failures"] = probe_ap_assoc_failures(col.c, a.ap, vmac)

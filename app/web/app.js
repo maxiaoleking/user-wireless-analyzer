@@ -118,7 +118,7 @@ function renderNew() {
     <div class="card" style="margin-top:22px">
       <h2><span class="n">3</span>离线源数据 JSON 导入复盘（无需连接 AC）</h2>
       <div class="import-bar">
-        <div class="mut" style="font-size:12.5px">支持导入现场 CLI 或异地采集的 <span class="mono">collect_*.json</span>、<span class="mono">offline_evidence.json</span> 或 <span class="mono">analysis.json</span>，使用 v4.0.0 因果引擎深度复盘并导出报告。</div>
+        <div class="mut" style="font-size:12.5px">支持导入现场 CLI 或异地采集的 <span class="mono">collect_*.json</span>、<span class="mono">offline_evidence.json</span> 或 <span class="mono">analysis.json</span>，使用 v4.0.1 因果引擎深度复盘并导出报告。</div>
         <div>
           <input type="file" id="f-import" accept=".json,application/json" style="display:none">
           <button class="btn ghost sm" id="btn-import" type="button">选择 JSON 文件导入分析…</button>

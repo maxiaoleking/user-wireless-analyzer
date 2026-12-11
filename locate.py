@@ -272,7 +272,7 @@ def _active_ap_and_bss(c, ap_name, bssid=None):
     并同时从 Cluster Role / cluster 列提取权威 Active AAC IP（如 'U (AAC=192.0.2.5)' -> '192.0.2.5'）。"""
     from collect import parse_active_ap, parse_bss_rows
     from aruba_ro import validate_cli_arg
-    safe_ap = validate_cli_arg(ap_name, "AP名称")
+    safe_ap = validate_cli_arg(ap_name, "AP名称", allow_space=True)
     ap_info = None
     r = None
     try:

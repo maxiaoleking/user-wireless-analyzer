@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""把 analyze.py (v4.0.0 全栈 6 维因果归因引擎) 的结果渲染成交付物：Excel(多 sheet) + 单文件自包含 HTML。
+"""把 analyze.py (v4.0.1 全栈 6 维因果归因引擎) 的结果渲染成交付物：Excel(多 sheet) + 单文件自包含 HTML。
 
 v4.0.0 升级:
   * 零第三方依赖容错：优先使用 openpyxl 生成带样式的 Excel；若运行环境无 openpyxl，自动启用标准库 OpenXML(.xlsx) 引擎，绝不崩溃！
@@ -12,6 +12,7 @@ HTML 铁律：inline CSS/JS，零外部依赖，Aruba Central 浅色视觉，SVG
 import argparse
 import html
 import json
+import re
 import sys
 import zipfile
 
@@ -491,6 +492,13 @@ def _build_excel_sheets(o):
     return sheets_spec
 
 
+def _safe_excel_val(v):
+    """防护 Excel 公式注入：对以 = + - @ \\t \\r 开头的字符串添加前导单引号强制按纯文本渲染。"""
+    if isinstance(v, str) and v and v[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + v
+    return v
+
+
 def write_excel(o, path):
     sheets_spec = _build_excel_sheets(o)
     try:
@@ -508,14 +516,14 @@ def write_excel(o, path):
 
     for name, headers, rows, widths, hl in sheets_spec:
         ws = wb.create_sheet(name[:31])
-        ws.append(headers)
+        ws.append([_safe_excel_val(h) for h in headers])
         for c in range(1, len(headers) + 1):
             cell = ws.cell(row=1, column=c)
             cell.fill = hfill
             cell.font = hfont
             cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         for r in rows:
-            ws.append(r)
+            ws.append([_safe_excel_val(x) for x in r])
         for i, w in enumerate(widths or [16] * len(headers), start=1):
             ws.column_dimensions[get_column_letter(i)].width = w
         ws.freeze_panes = "A2"
@@ -720,7 +728,7 @@ def write_html(o, path):
         "<title>Aruba 全栈 6 维专家因果取证报告 · %s</title>" % esc(m.get("ap") or m.get("victim_mac")),
         "<style>%s</style></head><body>" % CSS,
         "<header><div class='wrap'>",
-        "<div class='kicker'>Aruba AOS8 Full-Stack 6D Causal Forensics · v4.0.0 · show-only</div>",
+        "<div class='kicker'>Aruba AOS8 Full-Stack 6D Causal Forensics · v4.0.1 · show-only</div>",
         "<h1>Aruba 全栈 6 维无线故障因果归因报告</h1>",
         "<div class='sub'>对齐 Aruba ACMX 专家体系：UAC/AAC 双平面、Tunnel/Bridge 转发感知、双向 MCS/双 SNR 链路预算、频谱四象限细分与双向会话黑洞定界（全程只读 show）。</div>",
         "<div class='meta'>",
@@ -909,7 +917,9 @@ def write_html(o, path):
         if alerts:
             P.append("<table><thead><tr><th>Client Trail Alerts 控制器告警（共 %d 条）</th></tr></thead><tbody>" % len(alerts))
             for al in alerts[:20]:
-                P.append("<tr class='bad'><td class='mono'>%s</td></tr>" % esc(json.dumps(al, ensure_ascii=False)[:280]))
+                al_txt = json.dumps(al, ensure_ascii=False)[:280]
+                is_norm_al = bool(re.search(r"roamed\s+to\s+another\s+ap", al_txt, re.I))
+                P.append("<tr%s><td class='mono'>%s</td></tr>" % ("" if is_norm_al else " class='bad'", esc(al_txt)))
             P.append("</tbody></table>")
         if mgmt_rows:
             P.append("<table><thead><tr><th>802.11 管理帧时间</th><th>类型</th><th>SA</th><th>DA</th><th>信号</th><th>结果</th></tr></thead><tbody>")
@@ -929,8 +939,9 @@ def write_html(o, path):
             P.append("</tbody></table>")
         if deauths:
             P.append("<table><thead><tr><th>时间</th><th>Deauth 原因</th><th>来源</th></tr></thead><tbody>")
+            _norm_d_re = re.compile(r"dormant|inactivity|idle|sta\s+(?:has\s+)?left|client\s+(?:has\s+)?left|sapcp\s+ageout|roamed\s+to\s+another\s+ap", re.I)
             for d in deauths[:20]:
-                abn = "dormant" not in (d.get("reason") or "").lower()
+                abn = not _norm_d_re.search(d.get("reason") or "")
                 P.append("<tr%s><td class='mono'>%s</td><td>%s</td><td>%s</td></tr>" % (
                     " class='bad'" if abn else "", esc(d.get("ts")), esc(d.get("reason")), esc(d.get("host") or "trail")))
             P.append("</tbody></table>")
@@ -975,7 +986,7 @@ def write_html(o, path):
     else:
         P.append("<p class='note'>无命令审计记录。</p>")
 
-    P.append("<footer>本报告由 Aruba 空口与无线全栈 6 维因果取证工具链 v4.0.0 自动生成 · 全程只读 show 命令 · 零配置下发</footer>")
+    P.append("<footer>本报告由 Aruba 空口与无线全栈 6 维因果取证工具链 v4.0.1 自动生成 · 全程只读 show 命令 · 零配置下发</footer>")
     P.append("</div>"
              "<script>if(window.self===window.top&&location.hostname==='127.0.0.1'){"
              "var b=document.createElement('button');b.textContent='← 返回主页面';"

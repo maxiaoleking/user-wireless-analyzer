@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""空口归因 App 本地服务层 v4.0.0: ArubaOS 8 全栈 6 维因果只读取证工作台。
+"""空口归因 App 本地服务层 v4.0.1: ArubaOS 8 全栈 6 维因果只读取证工作台。
 
 v4.0.0 升级:
   * UAC / AAC 双平面 + Tunnel / Bridge 转发模式上下文全链路贯通 (locate -> collect -> analyze -> report)
@@ -38,7 +38,7 @@ import analyze as analyze_mod
 import report as report_mod
 
 APP_NAME = "AirtimeAnalyzer"
-VERSION = "4.0.0"
+VERSION = "4.0.1"
 
 
 def default_data_dir():
@@ -174,7 +174,7 @@ def load_history():
 
 
 def new_task(mac, ap_name, hosts, user, password, rounds, interval, auto_focus,
-             verify_tls=False, auto_cluster=True):
+             verify_tls=False, auto_cluster=True, max_stations=15):
     tid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     d = os.path.join(RUNS_DIR, tid)
     os.makedirs(d, exist_ok=True)
@@ -183,7 +183,7 @@ def new_task(mac, ap_name, hosts, user, password, rounds, interval, auto_focus,
          "password": password, "phase": "locating", "step_text": "初始化定位",
          "verdict": None, "bssid": None, "essid": None, "forwarding_mode": None,
          "collect_host": None, "user_host": None,
-         "rounds": rounds, "interval": interval, "max_stations": 0,
+         "rounds": rounds, "interval": interval, "max_stations": int(max_stations),
          "auto_focus": bool(auto_focus), "auto_cluster": bool(auto_cluster),
          "verify_tls": bool(verify_tls),
          "error": None, "attribution": None,
@@ -410,7 +410,7 @@ def run_full_pipeline(t):
 
 def run_reanalyze(t):
     try:
-        set_phase(t, "analyzing", step_text="使用 v4.0.0 因果引擎重新分析源数据")
+        set_phase(t, "analyzing", step_text="使用 v4.0.1 因果引擎重新分析源数据")
         raw = os.path.join(t["dir"], "collect_run.json")
         off = os.path.join(t["dir"], "offline_evidence.json")
         oe = None
@@ -429,9 +429,15 @@ def run_reanalyze(t):
         _finalize_analysis(t, o)
         tlog(t, "重新分析完成: %s" % t.get("headline"))
         set_phase(t, "done", step_text="已完成")
-    except Exception as e:
+    except KeyboardInterrupt:
+        raise
+    except BaseException as e:
         tlog(t, "重新分析异常: %s" % str(e)[:300])
         set_phase(t, "failed", error=str(e)[:300])
+    finally:
+        with STATE_LOCK:
+            if ACTIVE.get("id") == t["id"]:
+                ACTIVE["id"] = None
 
 
 def run_import_json(t, payload, filename):
@@ -468,9 +474,15 @@ def run_import_json(t, payload, filename):
         _finalize_analysis(t, o)
         tlog(t, "离线回放分析完成: %s" % t.get("headline"))
         set_phase(t, "done", step_text="已完成")
-    except Exception as e:
+    except KeyboardInterrupt:
+        raise
+    except BaseException as e:
         tlog(t, "导入分析失败: %s" % str(e)[:300])
         set_phase(t, "failed", error=str(e)[:300])
+    finally:
+        with STATE_LOCK:
+            if ACTIVE.get("id") == t["id"]:
+                ACTIVE["id"] = None
 
 
 def start_thread(fn, *args):

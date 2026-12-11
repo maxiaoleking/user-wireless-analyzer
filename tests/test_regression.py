@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""v4.0.0 全栈回归与 Aruba ACMX 专家物理/因果诊断测试套件。"""
+"""v4.0.1 全栈回归与 Aruba ACMX 专家物理/因果诊断测试套件。"""
 import glob
 import json
 import os
@@ -258,6 +258,54 @@ class DiagnosisAndPhysicsTests(unittest.TestCase):
         self.assertEqual(o["diagnosis"]["layers"]["client_rf"]["status"], "OK")
         self.assertEqual(o["diagnosis"]["primary_layer"], "CLEAN")
         self.assertIn("DTIM", " ".join(o["diagnosis"]["layers"]["client_rf"]["findings"]))
+
+        # 同时回归 write_html 对 Trail Alerts 与 Deauth 降噪渲染（确保无 NameError 且正常漫游/离网不标红）
+        run["meta"]["client_evidence_end"]["commands"]["trail_info"]["tables"]["Alerts"] = [
+            {"Reason": "STA has roamed to another AP", "Timestamp": "Dec 11 11:41:41"}
+        ]
+        run["meta"]["client_evidence_end"]["commands"]["trail_info"]["tables"]["Deauth Reason"] = [
+            {"Reason": "STA has left and is disassociated", "Timestamp": "Dec 11 12:26:42"}
+        ]
+        o2 = _analyze_obj(run)
+        with tempfile.TemporaryDirectory() as td:
+            hp = os.path.join(td, "r.html")
+            report.write_html(o2, hp)
+            htxt = open(hp, encoding="utf-8").read()
+            self.assertIn("STA has roamed to another AP", htxt)
+            self.assertNotIn("<tr class='bad'><td class='mono'>{&quot;Reason&quot;: &quot;STA has roamed to another AP", htxt)
+            self.assertNotIn("<tr class='bad'><td class='mono'>Dec 11 12:26:42</td><td>STA has left", htxt)
+
+    def test_active_download_p95_jitter_and_microburst_do_not_mask_upstream_dns_blackhole(self):
+        """活跃下载下射频满分、0% 丢包、均值延迟正常(<25ms) 仅偶发 P95=56.5ms 及 R7 73% 微突发，绝不压制上游 DNS 53 零回包黑洞！"""
+        dp_rows = [
+            {"Source IP": "192.0.2.50", "Destination IP": "192.0.2.26", "Prot": "17", "SPort": "61988", "DPort": "53", "Pkts": "13", "Bytes": "910", "Flags": "FCI"},
+            {"Source IP": "192.0.2.26", "Destination IP": "192.0.2.50", "Prot": "17", "SPort": "53", "DPort": "61988", "Pkts": "0", "Bytes": "0", "Flags": "FYI"},
+        ]
+        dp = collect.classify_datapath_rows(dp_rows, "192.0.2.50")
+        dp.update(available=True, host="192.0.2.11", ip="192.0.2.50")
+        run = _make_base_run(
+            band="5GHz", chan="149E", cb=12, noise_floor=-92,
+            ack_snr=46, rx_snr=53, tx_rate=1200, rx_rate=1200,
+            tx_retries_delta=0, ap_tx_time_delta=124000,  # ~2.07% AP airtime
+            dp_start=dp, dp_end=dp,
+            ping_probe={
+                "available": True, "ac_host": "192.0.2.10", "victim_ip": "192.0.2.50",
+                "icmp_blocked": False,
+                "ac": {"sent": 34, "recv": 34, "loss_pct": 0.0, "min_ms": 2.0, "avg_ms": 5.95, "p95_ms": 13.38, "jitter_ms": 2.5},
+                "client": {"sent": 34, "recv": 34, "loss_pct": 0.0, "min_ms": 5.49, "avg_ms": 19.72, "p95_ms": 69.88, "jitter_ms": 17.86, "max_consec_loss": 0},
+                "wifi_delta_min_ms": 3.49, "wifi_delta_avg_ms": 13.77, "wifi_delta_p95_ms": 56.5,
+                "samples": [],
+            },
+        )
+        run["snaps"][1]["stations"]["aa:bb:cc:dd:ee:ff"]["kv"]["Tx Data Bytes"] = "10500000"  # ~13.8 Mbps active flow
+        run["snaps"][1]["radios"]["0"]["kv"]["Ch Busy perct @ beacon intvl"] = "10 12 73 53 11"
+        o = _analyze_obj(run)
+        diag = o["diagnosis"]
+        self.assertEqual(diag["primary_layer"], "UPSTREAM")
+        self.assertEqual(diag["layers"]["upstream_net"]["status"], "ISSUE")
+        self.assertEqual(diag["layers"]["client_rf"]["status"], "WARN")
+        self.assertEqual(diag["layers"]["airtime_rf"]["status"], "WARN")
+        self.assertIn("MICROBURST", " ".join(diag["layers"]["airtime_rf"]["findings"]))
 
     def test_l2_only_downgraded_to_warn_and_bridge_mode_clean(self):
         o = _analyze_obj(_make_base_run(l2_only=True))
@@ -894,6 +942,241 @@ class DiagnosisAndPhysicsTests(unittest.TestCase):
         self.assertEqual(o["diagnosis"]["layers"]["client_rf"]["status"], "WARN")
         self.assertEqual(o["cluster_anchor_audit"]["bucket"], 192)
         self.assertTrue(o["cluster_anchor_audit"]["s_uac_synced"])
+
+    def test_p0_phy_events_split_and_cca_interference_unlocks_with_neighbors(self):
+        """P0-1 & P0-2: Rx PHY Events 不混入错帧率；CCA 非 Wi-Fi 干扰 >=20% 即使存在强邻居也应判 NON_WIFI_L1！"""
+        run = _make_base_run(band="2.4GHz", chan="11", cb=54, noise_floor=-94, phy_err_delta=0)
+        run["snaps"][0]["radios"]["0"]["kv"].update({
+            "Rx PHY Events": "123321487", "Rx CRC Errors": "7420668", "Rx PLCP Errors": "2438473",
+            "Rx Frames Received": "37903579",
+            "CCA percentage of our bss": "9", "CCA percentage of other bss": "44",
+            "CCA percentage of interference": "2",
+        })
+        run["snaps"][1]["radios"]["0"]["kv"].update({
+            "Rx PHY Events": "123323047", "Rx CRC Errors": "7420723", "Rx PLCP Errors": "2438485",
+            "Rx Frames Received": "37904467",
+            "CCA percentage of our bss": "8", "CCA percentage of other bss": "37",
+            "CCA percentage of interference": "2",
+        })
+        run["meta"]["monitor_ap_list"] = {"iso": "2026-12-11 12:00:00", "rows": [
+            {"bssid": "aa:00:00:00:00:01", "essid": "Neighbor1", "band": "2.4GHz", "chan": 11,
+             "chan_raw": "11", "curr_rssi": 55, "rssi_age_s": 5, "self": False},
+        ]}
+        o = _analyze_obj(run)
+        # 6s 窗口内 CRC+PLCP=67 -> 11.2/s，PHY Events=1560 独立记录不污染错帧率
+        self.assertLess(o["radio"]["0"]["phy_err_per_s"], 25.0)
+        self.assertGreater(o["radio"]["0"]["phy_events_per_s"], 200.0)
+        self.assertEqual(o["radio"]["0"]["cca_interference_avg_pct"], 2.0)
+        self.assertEqual(o["per_radio"]["0"]["interference_peak_pct"], 2)
+        # 2.4G CCI 处方不应包含 5GHz DFS（P1-1）
+        recs = " ".join(r["action"] for r in o["diagnosis"]["recommendations"])
+        self.assertIn("1/6/11", recs)
+        self.assertNotIn("DFS", recs)
+
+        # 当 CCA 非 Wi-Fi 干扰升至 28%，即便存在强 Wi-Fi 邻居 (n_strong > 0) 也必须命中 NON_WIFI_L1！
+        run["snaps"][1]["radios"]["0"]["kv"]["CCA percentage of interference"] = "28"
+        o2 = _analyze_obj(run)
+        self.assertIn("非 Wi-Fi L1", o2["diagnosis"]["headline"])
+
+    def test_p0_3_no_victim_marks_access_and_policy_unknown_and_converges_conf(self):
+        """P0-3 & P1-2 & P1-3: 未指定终端时 ACCESS/POLICY_UPSTREAM 必须为 UNKNOWN，ISSUE 置信度降为 MEDIUM！"""
+        run = _make_base_run(band="2.4GHz", chan="11", cb=54, noise_floor=-94)
+        run["meta"]["victim_mac"] = None
+        run["meta"]["client_evidence_start"] = {}
+        run["meta"]["client_evidence_end"] = {}
+        run["meta"]["role_rights"] = {"available": False}
+        run["meta"]["monitor_ap_list"] = {"iso": "2026-12-11 12:00:00", "rows": [
+            {"bssid": "aa:00:00:00:00:01", "essid": "Neighbor1", "band": "2.4GHz", "chan": 11,
+             "chan_raw": "11", "curr_rssi": 55, "rssi_age_s": 5, "self": False},
+        ]}
+        o = _analyze_obj(run)
+        diag = o["diagnosis"]
+        self.assertEqual(diag["layers"]["access_auth"]["status"], "UNKNOWN")
+        self.assertEqual(diag["layers"]["cluster_policy"]["status"], "UNKNOWN")
+        self.assertEqual(diag["layers"]["client_rf"]["status"], "UNKNOWN")
+        self.assertEqual(diag["layers"]["upstream_net"]["status"], "UNKNOWN")
+        self.assertEqual(diag["primary_layer"], "AIRTIME")
+        self.assertEqual(diag["confidence"], "MEDIUM")
+        self.assertIn("2.4GHz", diag["headline"])
+
+    def test_p0_4_system_status_structured_tables_eth_poe_mtu(self):
+        """P0-4: 解析 system-status 结构化表（Ethernet Speed/Duplex、Power Status、MTU Discovery、CPU）。"""
+        class FakeClient(object):
+            host = "192.0.2.10"
+            def run(self, cmd):
+                if "gre-tun-stats" in cmd:
+                    return aruba_ro.Result(cmd, b"{}", {"AP GRE Tunnel": []}, 1.0)
+                obj = {
+                    "Ethernet Duplex/Speed Settings": [{"Iface": "bond0", "Speed (Mbps)": "100", "Duplex": "Full"}],
+                    "Power Status": [
+                        {"Item": "Power Supply", "Value": ": POE-AF"},
+                        {"Item": "LLDP Power", "Value": ": status: POE AF, LLDP power: 0.0W"},
+                    ],
+                    "MTU Discovery": [
+                        {"IP": "192.0.2.10", "1500:tx/rx": "100/100", "1578/1598:tx/rx": "100/0"},
+                    ],
+                    "CPU and Memory Usage": [{"CPU Util(%)": "12", "Memory Util(%)": "35"}],
+                    "Peak CPU Util in the last one hour": [{"CPU Util(%)": "90", "Memory Util(%)": "40"}],
+                    "_data": [],
+                }
+                return aruba_ro.Result(cmd, b"{}", obj, 1.0)
+
+        gs = collect.probe_ap_gre_and_system(FakeClient(), "AP-Test")
+        syss = gs["system"]
+        self.assertTrue(syss["low_eth_speed"])
+        self.assertEqual(syss["eth_speed_mbps"], 100)
+        self.assertTrue(syss["poe_restricted"])
+        self.assertTrue(syss["gre_mtu_frag_risk"])
+        self.assertEqual(syss["cpu_peak_pct"], 90.0)
+
+        run = _make_base_run(gre_start=gs)
+        o = _analyze_obj(run)
+        self.assertEqual(o["diagnosis"]["layers"]["ap_tunnel"]["status"], "ISSUE")
+        f_txt = " ".join(o["diagnosis"]["layers"]["ap_tunnel"]["findings"])
+        self.assertIn("PoE", f_txt)
+        self.assertIn("1578/1598", f_txt)
+
+    def test_p1_arm_history_blacklist_single_round_utf8_and_formula_safety(self):
+        """P1-4, P1-5, P1-6, P1-7, P1-8, P2-1, P2-2, P2-3 全量回归。"""
+        # P1-4: ARM 历史过滤开机 Random(0->161E) 与纯功率调整(161E->161E)
+        class ArmClient(object):
+            host = "192.0.2.10"
+            def run(self, cmd):
+                if "blacklist" in cmd:
+                    raise aruba_ro.EmptyResponse("0 bytes")
+                return aruba_ro.Result(cmd, b"{}", {"ARM History": [
+                    {"Old Channel": "161E", "New Channel": "161E", "Old Power": "27", "New Power": "21", "Reason": "AM MaxEIRP"},
+                    {"Old Channel": "0", "New Channel": "161E", "Old Power": "0", "New Power": "Max", "Reason": "Random"},
+                    {"Old Channel": "36E", "New Channel": "149E", "Old Power": "21", "New Power": "21", "Reason": "R"},
+                ]}, 1.0)
+
+        arm = collect.probe_ap_arm_history(ArmClient(), "AP-01")
+        self.assertEqual(len(arm["channel_events"]), 1)
+        self.assertEqual(arm["channel_events"][0]["New Channel"], "149E")
+        self.assertEqual(len(arm["power_events"]), 1)
+
+        # P1-8: 黑名单探针失败返回 unknown=True 且 blacklisted=None
+        bl = collect.probe_blacklist(ArmClient(), "aa:bb:cc:dd:ee:ff")
+        self.assertTrue(bl["unknown"])
+        self.assertIsNone(bl["blacklisted"])
+
+        # P1-7: UTF-8 中文/括号与含空格 AP 名安全引号包裹
+        self.assertEqual(aruba_ro.validate_cli_arg("3F-会议室-(A)AP01", "AP名称", allow_space=True), "3F-会议室-(A)AP01")
+        self.assertEqual(aruba_ro.validate_cli_arg("3F Meeting AP01", "AP名称", allow_space=True), '"3F Meeting AP01"')
+        self.assertEqual(
+            aruba_ro.validate_readonly_cmd('show ap bss-table ap-name "3F Meeting AP01"'),
+            'show ap bss-table ap-name "3F Meeting AP01"',
+        )
+        self.assertEqual(
+            aruba_ro.validate_readonly_cmd("show ap bss-table ap-name 3F-会议室-AP01"),
+            "show ap bss-table ap-name 3F-会议室-AP01",
+        )
+
+        # P1-5 & P1-6: 单轮导入抛 ValueError 而非 SystemExit，server 捕获并置 failed；默认 max_stations=15
+        import server as srv_mod
+        with tempfile.TemporaryDirectory() as td:
+            srv_mod.DATA_DIR = td
+            srv_mod.RUNS_DIR = os.path.join(td, "runs")
+            os.makedirs(srv_mod.RUNS_DIR, exist_ok=True)
+            t = srv_mod.new_task("", "", [], "u", None, 2, 3, True)
+            self.assertEqual(t["max_stations"], 15)
+            bad_run = _make_base_run()
+            bad_run["snaps"] = bad_run["snaps"][:1]
+            srv_mod.run_import_json(t, bad_run, "one_round.json")
+            self.assertEqual(t["phase"], "failed")
+            self.assertIn("至少 2 轮", t["error"])
+
+        # P2-1: MCS 空索引总计行识别
+        mcs = analyze._extract_mcs_profile([
+            {"Tx Data Frames MCS 1 :": "10", "Tx Data Frames MCS 9 :": "90", "Tx Data Frames MCS :": "100"},
+            {"Tx Data Frames MCS 1 :": "20", "Tx Data Frames MCS 9 :": "180", "Tx Data Frames MCS :": "200"},
+        ], "tx")
+        self.assertEqual(mcs["total"], 100)
+        self.assertEqual(mcs["reported_total"], 100)
+        self.assertFalse(mcs["sum_mismatch"])
+
+        # P2-2: Excel 公式注入防护
+        self.assertEqual(report._safe_excel_val("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0")
+        self.assertEqual(report._safe_excel_val("Normal-SSID"), "Normal-SSID")
+
+        # P2-3: ArubaCommandError 独立于 ArubaAuthError
+        self.assertTrue(issubclass(aruba_ro.ArubaCommandError, aruba_ro.ArubaError))
+        self.assertFalse(issubclass(aruba_ro.ArubaCommandError, aruba_ro.ArubaAuthError))
+
+    def test_ap503_2x2_ctl_sentinel_92_and_light_idle_dtim_no_false_alarm(self):
+        """复现 AP-503 2x2 真机案例：CTL2/CTL3=92 为未装配天线链哨兵，且轻载 0% 丢包 DTIM=1 唤醒延迟不误报 CLIENT_RF ISSUE！"""
+        run = _make_base_run(
+            band="5GHz", chan="149E", cb=6, noise_floor=-92,
+            ack_snr=46, rx_snr=50, tx_rate=1134, rx_rate=1200,
+            tx_retries_delta=1, ps_state="Awake",
+            ping_probe={
+                "available": True, "ac_host": "192.0.2.10", "victim_ip": "192.0.2.50",
+                "icmp_blocked": False,
+                "ac": {"sent": 34, "recv": 34, "loss_pct": 0.0, "min_ms": 2.1, "avg_ms": 5.65, "p95_ms": 11.89, "jitter_ms": 3.0},
+                "client": {"sent": 34, "recv": 34, "loss_pct": 0.0, "min_ms": 6.58, "avg_ms": 54.57, "p95_ms": 106.65, "jitter_ms": 43.54, "max_consec_loss": 0},
+                "wifi_delta_min_ms": 4.48, "wifi_delta_avg_ms": 48.92, "wifi_delta_p95_ms": 94.76,
+                "samples": [],
+            },
+        )
+        run["snaps"][1]["stations"]["aa:bb:cc:dd:ee:ff"]["kv"].update({
+            "Rx Last SNR CTL0": "54", "Rx Last SNR CTL1": "50",
+            "Rx Last SNR CTL2": "92", "Rx Last SNR CTL3": "92",
+        })
+        o = _analyze_obj(run)
+        # CTL2/CTL3=92 应被过滤，仅保留 CTL0=54 / CTL1=50（差值 4dB 正常）
+        self.assertEqual(o["clients"][0]["ctl_chain_snrs"], {"CTL0": 54, "CTL1": 50})
+        self.assertEqual(o["clients"][0]["ctl_chain_imbalance_db"], 4)
+        self.assertEqual(o["diagnosis"]["layers"]["client_rf"]["status"], "OK")
+        self.assertEqual(o["diagnosis"]["primary_layer"], "CLEAN")
+        self.assertIn("DTIM", " ".join(o["diagnosis"]["layers"]["client_rf"]["findings"]))
+
+        # 同时回归 write_html 对 Trail Alerts 与 Deauth 降噪渲染（确保无 NameError 且正常漫游/离网不标红）
+        run["meta"]["client_evidence_end"]["commands"]["trail_info"]["tables"]["Alerts"] = [
+            {"Reason": "STA has roamed to another AP", "Timestamp": "Dec 11 11:41:41"}
+        ]
+        run["meta"]["client_evidence_end"]["commands"]["trail_info"]["tables"]["Deauth Reason"] = [
+            {"Reason": "STA has left and is disassociated", "Timestamp": "Dec 11 12:26:42"}
+        ]
+        o2 = _analyze_obj(run)
+        with tempfile.TemporaryDirectory() as td:
+            hp = os.path.join(td, "r.html")
+            report.write_html(o2, hp)
+            htxt = open(hp, encoding="utf-8").read()
+            self.assertIn("STA has roamed to another AP", htxt)
+            self.assertNotIn("<tr class='bad'><td class='mono'>{&quot;Reason&quot;: &quot;STA has roamed to another AP", htxt)
+            self.assertNotIn("<tr class='bad'><td class='mono'>Dec 11 12:26:42</td><td>STA has left", htxt)
+
+    def test_active_download_p95_jitter_and_microburst_do_not_mask_upstream_dns_blackhole(self):
+        """活跃下载下射频满分、0% 丢包、均值延迟正常(<25ms) 仅偶发 P95=56.5ms 及 R7 73% 微突发，绝不压制上游 DNS 53 零回包黑洞！"""
+        dp_rows = [
+            {"Source IP": "192.0.2.50", "Destination IP": "192.0.2.26", "Prot": "17", "SPort": "61988", "DPort": "53", "Pkts": "13", "Bytes": "910", "Flags": "FCI"},
+            {"Source IP": "192.0.2.26", "Destination IP": "192.0.2.50", "Prot": "17", "SPort": "53", "DPort": "61988", "Pkts": "0", "Bytes": "0", "Flags": "FYI"},
+        ]
+        dp = collect.classify_datapath_rows(dp_rows, "192.0.2.50")
+        dp.update(available=True, host="192.0.2.11", ip="192.0.2.50")
+        run = _make_base_run(
+            band="5GHz", chan="149E", cb=12, noise_floor=-92,
+            ack_snr=46, rx_snr=53, tx_rate=1200, rx_rate=1200,
+            tx_retries_delta=0, ap_tx_time_delta=124000,  # ~2.07% AP airtime
+            dp_start=dp, dp_end=dp,
+            ping_probe={
+                "available": True, "ac_host": "192.0.2.10", "victim_ip": "192.0.2.50",
+                "icmp_blocked": False,
+                "ac": {"sent": 34, "recv": 34, "loss_pct": 0.0, "min_ms": 2.0, "avg_ms": 5.95, "p95_ms": 13.38, "jitter_ms": 2.5},
+                "client": {"sent": 34, "recv": 34, "loss_pct": 0.0, "min_ms": 5.49, "avg_ms": 19.72, "p95_ms": 69.88, "jitter_ms": 17.86, "max_consec_loss": 0},
+                "wifi_delta_min_ms": 3.49, "wifi_delta_avg_ms": 13.77, "wifi_delta_p95_ms": 56.5,
+                "samples": [],
+            },
+        )
+        run["snaps"][1]["stations"]["aa:bb:cc:dd:ee:ff"]["kv"]["Tx Data Bytes"] = "10500000"  # ~13.8 Mbps active flow
+        run["snaps"][1]["radios"]["0"]["kv"]["Ch Busy perct @ beacon intvl"] = "10 12 73 53 11"
+        o = _analyze_obj(run)
+        diag = o["diagnosis"]
+        self.assertEqual(diag["primary_layer"], "UPSTREAM")
+        self.assertEqual(diag["layers"]["upstream_net"]["status"], "ISSUE")
+        self.assertEqual(diag["layers"]["client_rf"]["status"], "WARN")
+        self.assertEqual(diag["layers"]["airtime_rf"]["status"], "WARN")
+        self.assertIn("MICROBURST", " ".join(diag["layers"]["airtime_rf"]["findings"]))
 
 
 class RealDatasetsReplayTests(unittest.TestCase):
