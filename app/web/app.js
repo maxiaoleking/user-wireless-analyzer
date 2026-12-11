@@ -15,8 +15,20 @@ const LAYER_TXT = {
   UPSTREAM: "6. 上游网络定界", CLEAN: "无线 6 维正常", INSUFFICIENT_DATA: "证据不足",
 };
 const STATUS_SYM = {
-  ISSUE: "◆ 强证据", WARN: "▲ 疑似异常", OK: "● 已排除", UNKNOWN: "○ 证据缺失",
+  ISSUE: "FAIL · 强证据", WARN: "WARNING · 疑似异常", OK: "PASS · 已排除", UNKNOWN: "UNKNOWN · 证据缺失",
 };
+const STRAT_PRESETS = {
+  fast: { label: "快速取证", rounds: 6, interval: 5, tag: "", desc: "采样窗口 30s · 预计总耗时 45–60s，适合初步快速定界。" },
+  standard: { label: "标准取证", rounds: 12, interval: 6, tag: "推荐", desc: "采样窗口 72s · 预计总耗时 85–105s，6 维因果定界默认策略。" },
+  deep: { label: "深度取证", rounds: 20, interval: 6, tag: "专项 · >90s", desc: "采样窗口 120s · 预计总耗时 135–165s，适合偶发微突发与间歇性故障。" },
+};
+let curStrat = "standard";
+let lastConnTest = null;
+const _savedHosts = (() => { try { return localStorage.getItem("aa_hosts") || ""; } catch (e) { return ""; } })();
+const _savedUser = (() => { try { return localStorage.getItem("aa_user") || ""; } catch (e) { return ""; } })();
+let connPassMem = "";
+let connHostsMem = _savedHosts;
+let connUserMem = _savedUser;
 
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g, c =>
@@ -46,104 +58,303 @@ function setNav(view) {
 function go(view, taskId) {
   stopPoll(); curView = view; curTask = taskId || null; setNav(view);
   if (view === "new") renderNew();
+  else if (view === "offline") renderOffline();
   else if (view === "history") renderHistory();
   else if (view === "task") loadTask(taskId);
 }
 document.querySelectorAll(".nav-btn").forEach(b =>
   b.addEventListener("click", () => go(b.dataset.view)));
 
-/* ---------- 新建任务（单一入口 · 一键 6 维因果取证 + 离线 JSON 回放） ---------- */
+/* ---------- 新建无线取证工作台（Wireless Client Forensics Workbench） ---------- */
 function renderNew() {
+  const hostList = (connHostsMem || "").split(/[\s,;]+/).filter(Boolean);
+  const needExpandConn = !hostList.length || !connUserMem || !connPassMem;
+  const sp = STRAT_PRESETS[curStrat] || STRAT_PRESETS.standard;
+
   main.innerHTML = `<div class="wrap">
-    <h1>Aruba 全栈 6 维无线因果取证</h1>
-    <div class="sub">对齐 Aruba ACMX 专家体系：自动发现 Cluster 全节点，分离 UAC(用户面) 与 AAC(射频面)，识别 Tunnel/Bridge 转发模式、上下行双向 MCS/双 SNR、省电 DTIM 消歧、频谱四象限与双向零回包黑洞（全程只读 show）。</div>
-    <div class="card">
-      <h2><span class="n">1</span>排查目标与 AC 凭证</h2>
-      <div class="row">
-        <div class="field">
-          <label>故障终端 MAC（推荐填写）</label>
-          <input type="text" id="f-mac" placeholder="aa:bb:cc:dd:ee:ff" autocomplete="off" spellcheck="false">
-          <div class="hint">支持 : - . 或 12 位十六进制。自动解码 4-Way/802.1X/Portal/DHCP 异常；离线时自动跨集群取证并补采 24h 内历史 AP 空口基线。</div>
+    <div class="page-head">
+      <div>
+        <h1>Wireless Client Forensics</h1>
+        <div class="sub">针对单个 Aruba 无线客户端，自动发现 Cluster（UAC / AAC / AP）、收集只读无线证据并完成六维根因分析。</div>
+      </div>
+      <div class="head-pills">
+        <span class="head-pill ro">READ-ONLY</span>
+        <span class="head-pill">ARUBA AOS 8</span>
+      </div>
+    </div>
+
+    <div class="wb-grid">
+      <div>
+        <div class="card">
+          <h2>故障终端入口 <span class="opt-tag">MAC 自动定位</span></h2>
+          <div class="field" style="margin-bottom:4px">
+            <label>故障终端 MAC Address</label>
+            <input type="text" id="f-mac" class="hero-mac-input" placeholder="例如：AA:BB:CC:DD:EE:FF" autocomplete="off" spellcheck="false">
+            <div class="mac-msg" id="mac-msg"></div>
+            <div class="hint" style="margin-top:2px">支持 <code>:</code> / <code>-</code> / <code>.</code> 或 12 位十六进制。系统自动定位当前关联 AP、UAC 与 AAC；若终端已离线则自动拉取历史轨迹。</div>
+          </div>
+          <div class="auto-meta">
+            <div class="auto-meta-item"><div class="k">AP Name</div><div class="v" id="auto-ap-lbl">自动发现</div></div>
+            <div class="auto-meta-item"><div class="k">Controller</div><div class="v" id="auto-cl-lbl">${lastConnTest && lastConnTest.ok ? `Cluster 已识别 (${lastConnTest.cluster_count} 节点)` : "Cluster 自动识别"}</div></div>
+          </div>
+          <div class="coll-head" id="toggle-adv-target">
+            <span class="t">高级目标约束（仅自动定位失败或纯 AP 体检时展开）</span>
+            <span class="opt-tag">可选 ▾</span>
+          </div>
+          <div class="coll-body" id="adv-target-body">
+            <div class="field" style="margin-bottom:0">
+              <label>指定 AP 名称（可选）</label>
+              <input type="text" id="f-ap" placeholder="留空由 MAC 自动定位；纯 AP 空口体检时填写" autocomplete="off" spellcheck="false">
+            </div>
+          </div>
         </div>
-        <div class="field">
-          <label>指定 AP 名称（选填）</label>
-          <input type="text" id="f-ap" placeholder="仅做 AP 频谱体检或离线指定时填" autocomplete="off" spellcheck="false">
-          <div class="hint">可留空（由 MAC 自动定位）。若未填 MAC 则直接对该 AP 执行全量空口、底噪与重叠邻居体检。</div>
+
+        <div class="card">
+          <h2>Diagnostic Coverage <span class="mut" style="font-size:12.5px;font-weight:400">本次取证将自动检查以下 6 个方向（完成后动态展示 PASS / WARNING / FAIL / UNKNOWN）</span></h2>
+          <div class="cov-grid">
+            <div class="cov-item"><div class="cov-top"><span class="cov-title">1. Authentication</span><span class="cov-num">01</span></div>
+              <div class="cov-sub">802.1X / 4-Way / Portal / 黑名单 / 漫游轨迹</div></div>
+            <div class="cov-item"><div class="cov-top"><span class="cov-title">2. RF &amp; PHY</span><span class="cov-num">02</span></div>
+              <div class="cov-sub">双向 Tx/Rx MCS / 双 SNR / 驱动层 client-info 兜底</div></div>
+            <div class="cov-item"><div class="cov-top"><span class="cov-title">3. Airtime &amp; Microburst</span><span class="cov-num">03</span></div>
+              <div class="cov-sub">100ms 微突发 / 硬件 CCA 三分法 / 80MHz 退避</div></div>
+            <div class="cov-item"><div class="cov-top"><span class="cov-title">4. AP Datapath</span><span class="cov-num">04</span></div>
+              <div class="cov-sub">GRE 窗口增量 / 网口速率 / PoE 供电 / MTU</div></div>
+            <div class="cov-item"><div class="cov-top"><span class="cov-title">5. Cluster &amp; Policy</span><span class="cov-num">05</span></div>
+              <div class="cov-sub">UAC/AAC 锚点 / 剥离噪音 D / Role 限速</div></div>
+            <div class="cov-item"><div class="cov-top"><span class="cov-title">6. Traffic Path</span><span class="cov-num">06</span></div>
+              <div class="cov-sub">双向五元组持续零回包黑洞 (DNS / 业务出口)</div></div>
+          </div>
         </div>
       </div>
-      <div class="field">
-        <label>AC IP 地址（支持填单台 MD 自动发现全 Cluster 成员）</label>
-        <textarea id="f-hosts" placeholder="10.0.0.1（多套独立 AC 可逗号/换行分隔）" spellcheck="false"></textarea>
-        <div class="hint">自动识别集群内真实主用 UAC（用户/会话锚点）与 Active AAC（AP 射频锚点）进行双平面并发取证。</div>
+
+      <div>
+        <div class="card">
+          <h2 style="justify-content:space-between"><span>Aruba Controller Connection</span><span class="ok-tag">只读模式</span></h2>
+          <div class="kv-row"><span class="k">Cluster 节点</span><span class="v" id="conn-cl-sum">${lastConnTest && lastConnTest.ok ? `${lastConnTest.cluster_count} 个节点 (${esc(lastConnTest.aos_version)})` : (hostList.length ? `已填 ${hostList.length} 个 IP（自动发现）` : "未配置")}</span></div>
+          <div class="kv-row"><span class="k">连接通道</span><span class="v">HTTPS REST API (TCP 4343) · 无 SSH</span></div>
+          <div class="kv-row"><span class="k">命令权限</span><span class="v">showcommand 白名单 · 零配置写入</span></div>
+          <div class="kv-row"><span class="k">连接凭证</span><span class="v"><span class="ok-tag">仅驻留本次任务内存</span></span></div>
+          <div id="test-conn-box">${lastConnTest ? renderTestConnBox(lastConnTest) : ""}</div>
+          <button class="conn-btn" id="btn-toggle-conn" type="button">${needExpandConn ? "收起连接配置 ▴" : "展开连接配置 ▾"}</button>
+          <div class="coll-body ${needExpandConn ? "open" : ""}" id="conn-body">
+            <div class="field">
+              <label>AC IP 地址（填单台 MD 即可自动发现全 Cluster）</label>
+              <textarea id="f-hosts" placeholder="10.0.0.1（多套独立 AC 可逗号或换行分隔）" style="min-height:52px" spellcheck="false">${esc(connHostsMem)}</textarea>
+            </div>
+            <div class="row">
+              <div class="field"><label>只读账号</label>
+                <input type="text" id="f-user" placeholder="readonly" value="${esc(connUserMem)}" autocomplete="off"></div>
+              <div class="field"><label>密码</label>
+                <div class="pw-wrap"><input type="password" id="f-pass" value="${esc(connPassMem)}" autocomplete="new-password">
+                <button class="pw-toggle" id="pw-toggle" type="button">显示</button></div></div>
+            </div>
+            <div class="actions" style="margin-top:0">
+              <button class="btn ghost sm" id="btn-test-conn" type="button">Test Connection（3 秒连接测试）</button>
+            </div>
+            <div class="hint" style="margin-top:8px">密码绝不写入磁盘，任务结束后立即清空；代码级强制只读 <code>show</code> 白名单。</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Sampling Strategy（采样策略）</h2>
+          <div class="strat-list" id="strat-list">
+            ${Object.entries(STRAT_PRESETS).map(([k, v]) => `
+              <div class="strat-opt ${curStrat === k ? "active" : ""}" data-strat="${k}">
+                <div><div class="st-t">${v.label} ${v.tag ? `<span class="${k === "standard" ? "ok-tag" : "warn-tag"}" style="margin-left:6px">${v.tag}</span>` : ""}</div>
+                  <div class="st-d">${v.desc}</div></div>
+                <div class="st-m">${v.rounds} 轮 × ${v.interval}s</div>
+              </div>`).join("")}
+          </div>
+          <div class="coll-head" id="toggle-adv-samp">
+            <span class="t">高级采样参数与集群选项</span>
+            <span class="opt-tag" id="adv-samp-tag">${sp.rounds} 轮 / ${sp.interval}s ▾</span>
+          </div>
+          <div class="coll-body" id="adv-samp-body">
+            <div class="row">
+              <div class="field"><label>采样轮数 (2–30)</label>
+                <input type="number" id="f-rounds" value="${sp.rounds}" min="2" max="30"></div>
+              <div class="field"><label>采样间隔 (4–60s)</label>
+                <input type="number" id="f-interval" value="${sp.interval}" min="4" max="60" step="1"></div>
+            </div>
+            <label class="chk"><input type="checkbox" id="f-autocluster" checked> Cluster 全节点自动发现 (show lc-cluster)</label>
+            <label class="chk" style="margin-top:6px"><input type="checkbox" id="f-autofocus" checked> High-Density AP Protection（仅采目标 AP 射频基线与受害者高优指标，不扫描全网客户端）</label>
+            <label class="chk" style="margin-top:6px"><input type="checkbox" id="f-verify-tls"> 严格校验 AC HTTPS CA 证书（关闭表示显式接受内网自签名证书例外）</label>
+          </div>
+        </div>
       </div>
-      <div class="row">
-        <div class="field"><label>只读账号</label>
-          <input type="text" id="f-user" placeholder="readonly" autocomplete="off"></div>
-        <div class="field"><label>密码</label>
-          <div class="pw-wrap"><input type="password" id="f-pass" autocomplete="new-password">
-          <button class="pw-toggle" id="pw-toggle" type="button">显示</button></div></div>
-      </div>
-      <div class="scope-pills">
-        <span class="scope-pill"><b>维1</b> 4-Way/802.1X/Portal 解码 · Bridge/Tunnel 感知</span>
-        <span class="scope-pill"><b>维2</b> 双向 Tx/Rx MCS · 双 SNR 对称 · DTIM 省电消歧</span>
-        <span class="scope-pill"><b>维3</b> 100ms 微突发 · 底噪/PHY错帧 · 80MHz 主副碰撞</span>
-        <span class="scope-pill"><b>维4</b> AP GRE 窗口增量/分片 · 有线口协商</span>
-        <span class="scope-pill"><b>维5</b> 剥离广播噪音 D · Cluster VLAN · Role 限速</span>
-        <span class="scope-pill"><b>维6</b> 双向五元组零回包黑洞 (DNS/网关) 定界</span>
-      </div>
-      <div class="note">密码仅驻留本次任务内存，任务结束立即清空，<b>绝不写入磁盘</b>。代码级强制只读 show 白名单，零配置下发、不执行 write memory。</div>
     </div>
-    <div class="card">
-      <h2><span class="n">2</span>采样参数与专家选项</h2>
-      <div class="row">
-        <div class="field"><label>采样轮数</label>
-          <input type="number" id="f-rounds" value="12" min="2" max="30">
-          <div class="hint">2–30 轮，默认 12 轮。</div></div>
-        <div class="field"><label>采样间隔（秒）</label>
-          <input type="number" id="f-interval" value="6" min="4" max="60" step="1">
-          <div class="hint">4–60 秒，默认 6 秒（同步后台并发双路 Ping 测 RTT/抖动/突发连丢）。</div></div>
-      </div>
-      <label class="chk"><input type="checkbox" id="f-autocluster" checked>
-        Cluster 全节点自动发现（通过 show lc-cluster group-membership 自动补齐同集群其余 MD，防止单 IP 漏查其它 UAC/AAC）</label>
-      <label class="chk" style="margin-top:6px"><input type="checkbox" id="f-autofocus" checked>
-        高密 AP 自动保护（当目标 AP 关联终端 &gt; 25 台时，强制保留受害者并聚焦 Top 15 活跃终端，同时由硬件级 radio-stats 保底总空口）</label>
-      <label class="chk" style="margin-top:6px"><input type="checkbox" id="f-verify-tls">
-        严格校验 AC HTTPS 证书（仅当 AC 已部署受信任 CA 证书时开启；默认关闭以兼容内网自签名证书）</label>
-      <div class="hint" id="est" style="margin-top:8px"></div>
-    </div>
-    <div class="actions">
-      <button class="btn" id="btn-start">开始一键 6 维因果取证</button>
-      <span class="mut" id="locate-status"></span>
-    </div>
-    <div class="card" style="margin-top:22px">
-      <h2><span class="n">3</span>离线源数据 JSON 导入复盘（无需连接 AC）</h2>
-      <div class="import-bar">
-        <div class="mut" style="font-size:12.5px">支持导入现场 CLI 或异地采集的 <span class="mono">collect_*.json</span>、<span class="mono">offline_evidence.json</span> 或 <span class="mono">analysis.json</span>，使用 v4.0.1 因果引擎深度复盘并导出报告。</div>
+
+    <div class="cta-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:14px">
         <div>
-          <input type="file" id="f-import" accept=".json,application/json" style="display:none">
-          <button class="btn ghost sm" id="btn-import" type="button">选择 JSON 文件导入分析…</button>
+          <div style="font-size:16px;font-weight:750;color:var(--txt)">Ready to Diagnose</div>
+          <div class="mut" style="font-size:13px;margin-top:2px" id="est"></div>
         </div>
+        <div class="cta-summary" id="cta-summary"></div>
+      </div>
+      <div class="mut" id="locate-status" style="margin-bottom:8px;font-size:13px"></div>
+      <button class="cta-btn" id="btn-start" type="button">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        开始无线故障取证
+      </button>
+      <div class="cta-trust">
+        <span style="color:var(--ok-txt);font-weight:600">● Read-only · No Configuration Changes · On-demand Collection</span>
+        <span>单终端按需取证 · 支持离线 JSON 复盘</span>
       </div>
     </div>
   </div>`;
+
   const est = () => {
-    const r = +$("#f-rounds").value || 0, i = +$("#f-interval").value || 0;
-    $("#est").textContent = `预计实时采样窗口约 ${Math.round(r * i)} 秒（${r} 轮 × ${i}s），采集中可随时点击「★ 标记此刻卡顿」做打点闭环定界或提前中止。`;
+    const r = +$("#f-rounds").value || 12, iv = +$("#f-interval").value || 6;
+    const win = Math.round(r * iv);
+    const macVal = ($("#f-mac") ? $("#f-mac").value : "").trim();
+    const apVal = ($("#f-ap") ? $("#f-ap").value : "").trim();
+    const targetTxt = macVal ? "1 Client MAC" : (apVal ? `AP ${apVal}` : "待填 MAC");
+    $("#adv-samp-tag").textContent = `${r} 轮 / ${iv}s ▾`;
+    $("#est").textContent = `采样窗口 ${win}s · 预计总耗时 ${win + 15}–${win + 35}s（含 Cluster 发现、定位、CLI 采样、按需驱动兜底与 6 维分析）。`;
+    const cs = $("#cta-summary");
+    if (cs) {
+      cs.innerHTML = `<span class="cta-stat"><span class="k">Target</span><span class="v">${esc(targetTxt)}</span></span>
+        <span class="cta-stat"><span class="k">Diagnostics</span><span class="v">6 Dimensions</span></span>
+        <span class="cta-stat"><span class="k">Window / Total</span><span class="v">${win}s / ${win + 15}–${win + 35}s</span></span>`;
+    }
   };
-  $("#f-rounds").addEventListener("input", est); $("#f-interval").addEventListener("input", est); est();
+  est();
+  $("#f-mac").addEventListener("input", () => {
+    const raw = $("#f-mac").value.trim();
+    const hex = raw.replace(/[^0-9a-fA-F]/g, "");
+    const el = $("#mac-msg");
+    if (!raw) { el.className = "mac-msg"; el.textContent = ""; }
+    else if (hex.length === 12) {
+      const fmt = hex.toLowerCase().match(/../g).join(":");
+      el.className = "mac-msg ok"; el.textContent = `✓ MAC 格式有效 (${fmt})`;
+    } else {
+      el.className = "mac-msg err"; el.textContent = `格式待补全：当前 ${hex.length}/12 位十六进制`;
+    }
+    est();
+  });
+  $("#f-rounds").addEventListener("input", est);
+  $("#f-interval").addEventListener("input", est);
+  $("#f-ap").addEventListener("input", () => {
+    const v = $("#f-ap").value.trim();
+    $("#auto-ap-lbl").textContent = v ? `指定: ${v}` : "自动发现";
+    est();
+  });
+  $("#toggle-adv-target").addEventListener("click", () => $("#adv-target-body").classList.toggle("open"));
+  $("#toggle-adv-samp").addEventListener("click", () => $("#adv-samp-body").classList.toggle("open"));
+  $("#btn-toggle-conn").addEventListener("click", () => {
+    const b = $("#conn-body");
+    const open = b.classList.toggle("open");
+    $("#btn-toggle-conn").textContent = open ? "收起连接配置 ▴" : "展开连接配置 ▾";
+  });
+  document.querySelectorAll(".strat-opt").forEach(el => {
+    el.addEventListener("click", () => {
+      curStrat = el.dataset.strat;
+      const p = STRAT_PRESETS[curStrat];
+      $("#f-rounds").value = p.rounds;
+      $("#f-interval").value = p.interval;
+      document.querySelectorAll(".strat-opt").forEach(x => x.classList.toggle("active", x === el));
+      est();
+    });
+  });
   $("#pw-toggle").addEventListener("click", () => {
     const p = $("#f-pass"); const show = p.type === "password";
     p.type = show ? "text" : "password"; $("#pw-toggle").textContent = show ? "隐藏" : "显示";
   });
+  $("#f-hosts").addEventListener("input", () => {
+    connHostsMem = $("#f-hosts").value;
+    try { localStorage.setItem("aa_hosts", connHostsMem); } catch (e) {}
+  });
+  $("#f-user").addEventListener("input", () => {
+    connUserMem = $("#f-user").value;
+    try { localStorage.setItem("aa_user", connUserMem); } catch (e) {}
+  });
+  $("#f-pass").addEventListener("input", () => { connPassMem = $("#f-pass").value; });
+  $("#btn-test-conn").addEventListener("click", doTestConnection);
   $("#btn-start").addEventListener("click", doStart);
-  $("#btn-import").addEventListener("click", () => $("#f-import").click());
-  $("#f-import").addEventListener("change", doImportFile);
 }
 
-async function doImportFile(ev) {
-  const file = ev.target.files && ev.target.files[0];
-  if (!file) return;
-  const btn = $("#btn-import"); btn.disabled = true; btn.textContent = "正在导入分析…";
+function renderTestConnBox(r) {
+  const checks = r.checks || [];
+  if (checks.length) {
+    const pill = st => st === "PASS" ? '<span class="ok-tag">PASS</span>' :
+      (st === "WARN" ? '<span class="warn-tag">WARN</span>' : '<span class="bad-tag">FAIL</span>');
+    return `<div class="check-list">
+      ${checks.map(c => `<div class="check-row">
+        <span><b>${esc(c.name)}</b> <span class="mut">${esc(c.detail || "")}</span></span>
+        ${pill(c.status)}
+      </div>`).join("")}
+      <div class="check-row"><span class="mut">连接耗时</span><span class="mono">${r.elapsed_ms || 0}ms</span></div>
+    </div>`;
+  }
+  if (r.ok) {
+    return `<div class="test-res ok"><b>✓ 连接成功 (${r.elapsed_ms}ms)</b> · ${esc(r.ac_model)} / AOS ${esc(r.aos_version)} · Cluster ${r.cluster_count} 节点</div>`;
+  }
+  return `<div class="test-res err"><b>✗ 连接失败 (${r.elapsed_ms || 0}ms)</b> · ${esc(r.error || "请检查 IP/端口 4343/账号密码")}</div>`;
+}
+
+async function doTestConnection() {
+  const hosts = $("#f-hosts").value, user = $("#f-user").value, password = $("#f-pass").value;
+  const verify_tls = $("#f-verify-tls").checked;
+  connHostsMem = hosts; connUserMem = user; connPassMem = password;
+  try { localStorage.setItem("aa_hosts", hosts); localStorage.setItem("aa_user", user); } catch (e) {}
+  const btn = $("#btn-test-conn"); btn.disabled = true; btn.textContent = "正在测试连通性与集群发现…";
+  try {
+    const r = await api("/api/test-connection", {
+      method: "POST",
+      body: JSON.stringify({ hosts, user, password, verify_tls }),
+    });
+    lastConnTest = r;
+    $("#test-conn-box").innerHTML = renderTestConnBox(r);
+    if (r.ok) {
+      $("#conn-cl-sum").textContent = `${r.cluster_count} 个节点 (${r.aos_version})`;
+      $("#auto-cl-lbl").textContent = `Cluster 已识别 (${r.cluster_count} 节点)`;
+      toast(`连接成功：${r.ac_model} · ${r.cluster_count} 节点`);
+    } else {
+      toast("连接测试失败：" + (r.error || ""), true);
+    }
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    btn.disabled = false; btn.textContent = "Test Connection（3 秒连接测试）";
+  }
+}
+
+/* ---------- 离线 JSON 复盘独立工作页（支持拖拽导入） ---------- */
+function renderOffline() {
+  main.innerHTML = `<div class="wrap">
+    <h1>Offline Analysis · 离线源数据复盘</h1>
+    <div class="sub">无需连接 Aruba 控制器：直接拖入或选择现场采集的 <code>collect_*.json</code>、<code>offline_evidence.json</code> 或 <code>analysis.json</code>，使用最新 v4.1 因果引擎重新分析与导出报告。</div>
+    <div class="card">
+      <input type="file" id="f-import" accept=".json,application/json" style="display:none">
+      <div class="dropzone" id="dropzone">
+        <svg viewBox="0 0 24 24" width="42" height="42" fill="none" stroke="var(--acc)" stroke-width="1.6" stroke-linecap="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+        <h3>拖拽 JSON 文件到此处，或点击选择文件</h3>
+        <p>支持单次 32MB 以内的源数据 JSON；自动执行终端身份画像、串台防护、漫游事件链与 6 维因果复盘。</p>
+        <button class="btn" id="btn-import" type="button">选择 JSON 文件导入分析…</button>
+      </div>
+    </div>
+  </div>`;
+  const dz = $("#dropzone"), fi = $("#f-import"), btn = $("#btn-import");
+  btn.addEventListener("click", ev => { ev.stopPropagation(); fi.click(); });
+  dz.addEventListener("click", () => fi.click());
+  fi.addEventListener("change", ev => {
+    const f = ev.target.files && ev.target.files[0];
+    if (f) importJsonFile(f, btn);
+    ev.target.value = "";
+  });
+  dz.addEventListener("dragover", ev => { ev.preventDefault(); dz.classList.add("dragover"); });
+  dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+  dz.addEventListener("drop", ev => {
+    ev.preventDefault(); dz.classList.remove("dragover");
+    const f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+    if (f) importJsonFile(f, btn);
+  });
+}
+
+async function importJsonFile(file, btn) {
+  if (btn) { btn.disabled = true; btn.textContent = "正在导入并执行因果复盘…"; }
   try {
     const txt = await file.text();
     let payload;
@@ -157,8 +368,7 @@ async function doImportFile(ev) {
   } catch (e) {
     toast(e.message, true);
   } finally {
-    btn.disabled = false; btn.textContent = "选择 JSON 文件导入分析…";
-    ev.target.value = "";
+    if (btn) { btn.disabled = false; btn.textContent = "选择 JSON 文件导入分析…"; }
   }
 }
 
@@ -171,8 +381,16 @@ async function doStart() {
   const verify_tls = $("#f-verify-tls").checked;
   if (!mac.trim() && !ap_name.trim())
     return toast("请至少填写「故障终端 MAC」或「指定 AP 名称」之一", true);
-  if (!hosts.trim() || !user.trim() || !password)
-    return toast("请填写 AC IP、只读账号与密码", true);
+  if (!hosts.trim() || !user.trim() || !password) {
+    const cb = $("#conn-body");
+    if (cb && !cb.classList.contains("open")) {
+      cb.classList.add("open");
+      $("#btn-toggle-conn").textContent = "收起连接配置 ▴";
+    }
+    return toast("请先在右侧「Aruba Controller Connection」填写 AC IP、只读账号与密码", true);
+  }
+  connHostsMem = hosts; connUserMem = user; connPassMem = password;
+  try { localStorage.setItem("aa_hosts", hosts); localStorage.setItem("aa_user", user); } catch (e) {}
   const btn = $("#btn-start"); btn.disabled = true;
   $("#locate-status").innerHTML = '<span class="spin"></span>正在启动 6 维双平面取证流水线…';
   try {
@@ -235,10 +453,62 @@ function logHtml(lines) {
   return `<div class="log" id="logbox">${h || "（暂无日志）"}</div>`;
 }
 
+function renderClusterTopology(uac, aac, ap, standbyUac, bucket, aosVer) {
+  if (!uac && !aac && !ap) return "";
+  return `<div class="card">
+    <h2 style="justify-content:space-between">
+      <span>Aruba Cluster Discovery ${aosVer ? `<span class="mut" style="font-size:12.5px;font-weight:400">· AOS ${esc(aosVer)}</span>` : ""}</span>
+      <span class="ok-tag">Discovered</span>
+    </h2>
+    <div class="topo-box">
+      <div class="topo-node"><span class="topo-role uac">UAC · User Anchor</span>
+        <div class="topo-val">${esc(uac || "—")}</div>
+        <div class="topo-sub">${standbyUac ? `S-UAC 热备: ${esc(standbyUac)}${bucket != null ? ` · Bucket ${esc(bucket)}` : ""}` : "用户 L3 会话 / 认证 / 策略锚点"}</div></div>
+      <div class="topo-node"><span class="topo-role aac">AAC · AP Anchor</span>
+        <div class="topo-val">${esc(aac || uac || "—")}</div>
+        <div class="topo-sub">${aac && uac && aac !== uac ? "独立射频锚点（已自动双平面并发采集）" : "AP 射频 / 空口 / 驱动统计锚点"}</div></div>
+      <div class="topo-node"><span class="topo-role ap">AP · Radio Access</span>
+        <div class="topo-val">${esc(ap || "自动发现中…")}</div>
+        <div class="topo-sub">实时空口 / 微突发 / 终端链路采集目标</div></div>
+    </div></div>`;
+}
+
+function renderLiveStepper(phase, d) {
+  const m = d.meta || {}, p = d.progress || {};
+  const tot = p.rounds_total || m.rounds || 12, done = p.rounds_done || 0;
+  const elapsed = p.elapsed || 0;
+  const iv = m.interval || 6;
+  const remS = phase === "collecting" ? Math.max(0, Math.round((tot - done) * iv + 8)) : (phase === "locating" ? Math.round(tot * iv + 15) : 5);
+  const pct = phase === "locating" ? 12 : (phase === "analyzing" ? 92 : Math.min(88, 22 + Math.round((done / Math.max(1, tot)) * 66)));
+  const logsText = (d.log_tail || []).join("\n");
+  const hasDriverFallback = /client-info/.test(logsText);
+  const stages = [
+    { t: "Controller Discovery", st: phase === "locating" ? "active" : "done", d: phase === "locating" ? "正在发现 Cluster 成员与主用控制器…" : "Cluster 节点发现完成" },
+    { t: "Client Identification", st: phase === "locating" ? "pending" : "done", d: m.ap ? `已定位 AP ${m.ap} · UAC ${m.uac_host || m.ac_host || "—"} · AAC ${m.aac_host || m.ac_host || "—"}` : "等待定位终端关联 AP 与 UAC/AAC" },
+    { t: "RF & PHY Sampling", st: phase === "collecting" ? "active" : (phase === "analyzing" ? "done" : "pending"), d: phase === "collecting" ? `第 ${done} / ${tot} 轮采集中（已用时 ${elapsed}s）` : (phase === "analyzing" ? `已完成 ${done} 轮实时空口与射频采样` : "等待进入多轮射频窗口采样") },
+    { t: "Authentication & Roaming", st: phase === "analyzing" ? "done" : (phase === "collecting" && done >= 1 ? "active" : "pending"), d: phase === "analyzing" ? "已完成 trail-info / user-log / 双向会话采集" : "首末快照核验认证、漫游与双向五元组会话" },
+    { t: "Conditional Driver Fallback", st: hasDriverFallback ? "done" : (phase === "analyzing" ? "done" : "pending"), d: hasDriverFallback ? "已触发 show ap debug client-info 驱动层兜底" : "按需触发（仅当 client-stats 为 0 字节时执行）" },
+    { t: "Causal Analysis", st: phase === "analyzing" ? "active" : "pending", d: phase === "analyzing" ? "正在执行 6 维因果归因与终端画像生成…" : "等待采样结束后执行" },
+  ];
+  return `<div class="card">
+    <h2 style="justify-content:space-between">
+      <span><span class="spin"></span>Forensic Collection · ${esc(m.step_text || PHASE_TXT[phase] || phase)}</span>
+      <span class="badge b-${esc(phase)}">${pct}%</span>
+    </h2>
+    <div class="prog"><i style="width:${pct}%"></i></div>
+    <div class="prog-txt"><span>已用时 ${elapsed}s</span><span>预计剩余约 ${remS}s</span></div>
+    <div class="stepper">
+      ${stages.map((s, idx) => `
+        <div class="step-row ${s.st}">
+          <span class="step-dot">${s.st === "done" ? "✓" : (idx + 1)}</span>
+          <div><div class="step-t">${s.t}</div><div class="step-d">${esc(s.d)}</div></div>
+        </div>`).join("")}
+    </div></div>`;
+}
+
 function viewLocating(d) {
-  return `<div class="card"><h2><span class="spin"></span>${esc(d.meta.step_text || "正在跨集群定位 UAC / AAC 双平面表项")}</h2>
-    <div class="mut" style="margin-bottom:12px">自动发现同集群控制器并区分主用 UAC 与 Active AAC，定位完成后直接进入全量采集。</div>
-    ${logHtml(d.log_tail)}</div>`;
+  return renderLiveStepper("locating", d) +
+    `<div class="card"><h2>实时执行日志</h2>${logHtml(d.log_tail)}</div>`;
 }
 
 function viewNotFound(d) {
@@ -261,18 +531,17 @@ function queriedTable(q) {
 }
 
 function viewCollecting(d) {
-  const p = d.progress, tot = p.rounds_total || d.meta.rounds || 12, done = p.rounds_done || 0;
-  const pct = tot ? Math.min(100, Math.round(done / tot * 100)) : 0;
-  const evs = d.events || [];
-  return `<div class="card"><h2><span class="spin"></span>${esc(d.meta.step_text || "6 维双平面采集中（只读 show）")}</h2>
-    <div class="prog"><i style="width:${pct}%"></i></div>
-    <div class="prog-txt"><span>第 ${done} / ${tot} 轮</span><span>已用时 ${p.elapsed || 0}s</span></div>
-    <div class="actions" style="margin-top:14px">
-      <button class="btn lag" id="btn-lag">★ 标记此刻游戏卡顿</button>
-      <button class="btn danger sm" id="btn-cancel">中止采集（用已采轮次出报告）</button>
-    </div>
-    ${evs.length ? `<div class="ev-chips">${evs.map(e => `<span class="ev-chip">★ ${esc(e.iso)} ${esc(e.label)}</span>`).join("")}</div>` : '<div class="hint" style="margin-top:8px">玩家感到卡顿/跳 Ping 瞬间点击红色按钮，因果引擎会自动校验该时刻是否命中 100ms 微突发、队列丢包或重传尖峰（若均平稳则实证排除空口）。</div>'}
-    <div style="margin-top:14px">${logHtml(d.log_tail)}</div></div>`;
+  const m = d.meta || {}, evs = d.events || [];
+  return renderClusterTopology(m.uac_host || m.ac_host, m.aac_host || m.ac_host, m.ap) +
+    renderLiveStepper("collecting", d) +
+    `<div class="card">
+      <h2>现场交互与实时日志</h2>
+      <div class="actions" style="margin-top:0">
+        <button class="btn lag" id="btn-lag">★ 标记此刻卡顿瞬间</button>
+        <button class="btn danger sm" id="btn-cancel">中止采集（用已采轮次直接出报告）</button>
+      </div>
+      ${evs.length ? `<div class="ev-chips">${evs.map(e => `<span class="ev-chip">★ ${esc(e.iso)} ${esc(e.label)}</span>`).join("")}</div>` : '<div class="hint" style="margin-top:8px">用户感到卡顿/掉线瞬间点击红色按钮，因果引擎会自动对齐该时刻的 100ms 微突发、重传与队列丢包。</div>'}
+      <div style="margin-top:12px">${logHtml(d.log_tail)}</div></div>`;
 }
 
 function bindCollecting(d) {
@@ -291,9 +560,10 @@ function bindCollecting(d) {
 }
 
 function viewAnalyzing(d) {
-  return `<div class="card"><h2><span class="spin"></span>${esc(d.meta.step_text || "6 维因果定界分析与处方生成")}</h2>
-    <div class="mut" style="margin-bottom:12px">正在执行双向 MCS/双 SNR 链路预算建模、频谱四象限细分、认证流水语义解码与双向五元组会话回包核验…</div>
-    ${logHtml(d.log_tail)}</div>`;
+  const m = d.meta || {};
+  return renderClusterTopology(m.uac_host || m.ac_host, m.aac_host || m.ac_host, m.ap) +
+    renderLiveStepper("analyzing", d) +
+    `<div class="card"><h2>实时执行日志</h2>${logHtml(d.log_tail)}</div>`;
 }
 
 function viewFailed(d) {
@@ -384,23 +654,103 @@ function renderDualMcsChart(rec) {
   return txB ? `<div style="margin-bottom:14px">${txB}</div>` : (rxB ? `<div style="margin-bottom:14px">${rxB}</div>` : "");
 }
 
-/* ---------- 结果页（因果链 + 专家处方 + 6 维矩阵 + 时间轴 + 6 Tab 下钻） ---------- */
+/* ---------- 结果页（Evidence Chain + Cluster 拓扑 + 终端画像 + 6 维矩阵 + 漫游链 + 下钻） ---------- */
+function renderClientProfileCard(cp) {
+  if (!cp || !cp.available) return "";
+  const pill = v => `<span class="cap-pill cap-${esc(v || "Unknown")}">${esc(v || "Unknown")}</span>`;
+  const stTag = cp.status === "Connected" ? '<span class="ok-tag">Connected</span>' : `<span class="bad-tag">${esc(cp.status || "Unknown")}</span>`;
+  return `<div class="card">
+    <h2 style="justify-content:space-between">
+      <span>Client Identity Profile · <span class="mono">${esc(cp.mac)}</span>${cp.driver_fallback_used ? ' <span class="ok-tag">已启用驱动层兜底</span>' : ""}</span>
+      ${stTag}
+    </h2>
+    <div class="id-grid">
+      <div class="id-cell"><div class="k">厂商 (OUI)</div><div class="v">${esc(cp.vendor || "Unknown")}</div></div>
+      <div class="id-cell"><div class="k">设备类型 / 主机名</div><div class="v">${esc(cp.device_type || "Unknown")} · ${esc(cp.hostname || "Unknown")}</div></div>
+      <div class="id-cell"><div class="k">IP / SSID / 在线时长</div><div class="v mono">${esc(cp.ip || "Unknown")} · ${esc(cp.essid || "—")} · ${esc(cp.age || "Unknown")}</div></div>
+      <div class="id-cell"><div class="k">当前 PHY (声明 PHY)</div><div class="v mono">${esc(cp.phy || "Unknown")} (${esc(cp.advertised_phy || "Unknown")})</div></div>
+      <div class="id-cell"><div class="k">空间流 (声明 / 协商 / 当前)</div><div class="v">${esc(cp.advertised_nss)} / ${esc(cp.negotiated_nss)} / <b>${esc(cp.current_nss)}</b></div></div>
+      <div class="id-cell"><div class="k">频宽 (声明 / 协商 / 当前)</div><div class="v">${esc(cp.advertised_width)} / ${esc(cp.negotiated_width)} / <b>${esc(cp.current_width)}</b></div></div>
+      <div class="id-cell" style="grid-column:span 2"><div class="k">802.11k / 11v / 11r / 11w（严格三态）</div>
+        <div class="v" style="margin-top:3px">11k ${pill(cp.dot11k)} 11v ${pill(cp.dot11v)} 11r ${pill(cp.dot11r)} 11w ${pill(cp.dot11w)}</div></div>
+    </div>
+    ${cp.assoc_mac_mismatch ? '<div class="hint" style="color:var(--warn-txt);margin-top:8px">⚠ 历史抓包中的 ap_association 关联行 MAC 与目标终端不匹配，已自动丢弃以防串台，缺失能力字段诚实标为 Unknown。</div>' : ""}
+  </div>`;
+}
+
+function renderRoamingTimelineCard(rc) {
+  if (!rc || !rc.available) return "";
+  const evs = rc.events || [];
+  if (!evs.length) return "";
+  return `<div class="card">
+    <h2 style="justify-content:space-between">
+      <span>Roaming Timeline · 漫游事件链</span>
+      ${rc.ping_pong_30m ? '<span class="bad-tag">30 分钟内乒乓漫游</span>' : `<span class="opt-tag">共 ${rc.total_roams || evs.length} 次切换</span>`}
+    </h2>
+    <div class="mut" style="font-size:12.5px;margin-bottom:10px">${esc(rc.note || "")}（注：trail-info 仅含单点时间戳，绝不伪造空口中断毫秒数）</div>
+    <div class="tbl-wrap"><table><thead><tr><th>切换时间</th><th>源 AP / BSSID (频段/信道)</th><th>目标 AP / BSSID (频段/信道)</th><th>前/后信号</th><th>距上次切换</th><th>漫游方式</th></tr></thead><tbody>
+      ${evs.map(ev => {
+        const sbc = ev.source_band && ev.source_band !== "Unknown" ? `${ev.source_band} ch${ev.source_chan || "?"}` : "Unknown";
+        const tbc = ev.target_band && ev.target_band !== "Unknown" ? `${ev.target_band} ch${ev.target_chan || "?"}` : "Unknown";
+        const srs = ev.source_rssi != null ? `${ev.source_rssi} dBm` : "Unknown";
+        const trs = ev.target_rssi != null ? `${ev.target_rssi} dBm` : "Unknown";
+        const gap = ev.interval_since_prev_s != null ? `${ev.interval_since_prev_s}s` : "Unknown";
+        return `<tr class="${ev.same_ap_band_switch && ev.in_recent_30m ? "hot" : ""}">
+          <td>${esc(ev.ts)}</td><td>${esc(ev.source_ap)} / ${esc(ev.source_bssid)} (${esc(sbc)})</td>
+          <td>${esc(ev.target_ap)} / ${esc(ev.target_bssid)} (${esc(tbc)})</td>
+          <td>${esc(srs)} → ${esc(trs)}</td><td>${esc(gap)}</td><td>${esc(ev.roam_method || "Unknown")}</td></tr>`;
+      }).join("")}
+    </tbody></table></div></div>`;
+}
+
 function viewDone(d) {
   const a = d.analysis, m = d.meta;
   if (!a) return `<div class="card"><h2>分析文件缺失</h2><button class="btn sm" onclick="reanalyze('${m.id}')">重新分析</button></div>`;
   const diag = a.diagnosis || {}, layers = diag.layers || {};
   const recs = diag.recommendations || [];
   const tv = a.target_victim || {};
+  const rec = tv.record || {};
   const le = a.lag_event_correlations || [];
+  const cp = a.client_profile || {};
+  const rc = a.roaming_chain || {};
+  const ciFb = a.client_info_fallback || {};
+  const dp = a.datapath_summary || {};
   const barCls = diag.primary_layer === "CLEAN" ? "" :
     (["ACCESS", "UPSTREAM", "POLICY_UPSTREAM", "AP_TUNNEL"].includes(diag.primary_layer) ? " bad" : " warn");
 
-  const layerCards = Object.values(layers).map(lv => `
-    <div class="layer-card st-${esc(lv.status)}">
+  // 3-Column Evidence Chain Factual Summary
+  const rdKey = tv.radio != null ? String(tv.radio) : String((a.verdict || {}).busiest_radio || "");
+  const rObj = (a.radio || {})[rdKey] || {};
+  const txRet = rec.retry_rate_pct != null ? `${rec.retry_rate_pct.toFixed(1)}%` : (ciFb.tx_retry_pct != null ? `${ciFb.tx_retry_pct}% (驱动)` : "Unknown");
+  const rxRet = rec.rx_retry_rate_pct != null ? `${rec.rx_retry_rate_pct.toFixed(1)}%` : (ciFb.rx_retry_pct != null ? `${ciFb.rx_retry_pct}% (驱动)` : "Unknown");
+  const evChainHtml = `<div class="ev-grid">
+    <div class="ev-card"><h4>Evidence 01 · RF &amp; PHY</h4>
+      <div class="kv-row"><span class="k">末轮 SNR (ACK/数据)</span><span class="v mono">${rec.ack_snr_end != null ? `${rec.ack_snr_end}/${rec.rx_snr_end != null ? rec.rx_snr_end : "—"} dB` : (ciFb.smoothed_rssi != null ? `RSSI ${ciFb.smoothed_rssi} dBm` : "Unknown")}</span></div>
+      <div class="kv-row"><span class="k">下/上行 PHY 速率</span><span class="v mono">${rec.tx_rate_end != null ? `${rec.tx_rate_end}/${rec.rx_rate_end != null ? rec.rx_rate_end : "—"} Mbps` : "Unknown"}</span></div>
+      <div class="kv-row"><span class="k">下/上行重传率</span><span class="v mono">${esc(txRet)} / ${esc(rxRet)}</span></div>
+    </div>
+    <div class="ev-card"><h4>Evidence 02 · Airtime &amp; AP</h4>
+      <div class="kv-row"><span class="k">Channel Busy 均值/微突发</span><span class="v mono">${rObj.channel_busy_1s_avg != null ? `${rObj.channel_busy_1s_avg.toFixed(1)}% / ${rObj.microburst_max != null ? rObj.microburst_max + "%" : "—"}` : "Unknown"}</span></div>
+      <div class="kv-row"><span class="k">底噪 / 非 Wi-Fi 干扰</span><span class="v mono">${rObj.noise_floor != null ? `${rObj.noise_floor} dBm` : "—"} / ${rObj.cca_interference_avg_pct != null ? rObj.cca_interference_avg_pct + "%" : "—"}</span></div>
+      <div class="kv-row"><span class="k">AP 硬件与隧道</span><span class="v">${esc(STATUS_SYM[(layers.ap_tunnel || {}).status] || "—")}</span></div>
+    </div>
+    <div class="ev-card"><h4>Evidence 03 · Policy &amp; Upstream</h4>
+      <div class="kv-row"><span class="k">接入与认证</span><span class="v">${esc(STATUS_SYM[(layers.access_auth || {}).status] || "—")}</span></div>
+      <div class="kv-row"><span class="k">业务 ACL 持续拦截 (D)</span><span class="v mono">${dp.available ? `${dp.persisted_business_deny != null ? dp.persisted_business_deny : (dp.persisted_deny || 0)} 条` : "Unknown"}</span></div>
+      <div class="kv-row"><span class="k">持续零回包黑洞</span><span class="v mono">${dp.available ? `${dp.persisted_unanswered || 0} 条 (单快照 ${dp.unanswered_count || 0})` : "Unknown"}</span></div>
+    </div>
+  </div>`;
+
+  const layerTabMap = {
+    access_auth: "conn", client_rf: "peers", airtime_rf: "airtime",
+    ap_tunnel: "infra", cluster_policy: "infra", upstream_net: "datapath",
+  };
+  const layerCards = Object.entries(layers).map(([lk, lv]) => `
+    <div class="layer-card clickable st-${esc(lv.status)}" data-jump-tab="${esc(layerTabMap[lk] || "airtime")}" title="点击查看该维度详细证据">
       <div class="layer-head"><span>${esc(lv.name)}</span>
         <span class="st-pill">${esc(STATUS_SYM[lv.status] || lv.badge || lv.status)}</span></div>
       <ul>${(lv.findings || []).map(f => `<li>${esc(f)}</li>`).join("") || "<li>暂无直接异常</li>"}</ul>
-      ${lv.missing && lv.missing.length ? `<div class="miss">缺失：${esc(lv.missing.join("；"))}</div>` : ""}
+      ${lv.missing && lv.missing.length ? `<div class="miss"><b>证据缺失：</b>${esc(lv.missing.join("；"))}</div>` : ""}
     </div>`).join("");
 
   const playbookCard = recs.length ? `<div class="card">
@@ -425,37 +775,32 @@ function viewDone(d) {
   const env = a.env_info || {};
   const pp = a.ping_summary || {};
   const csum = a.command_summary || [];
-  const capAud = a.capability_audit || {};
   const cluAud = a.cluster_anchor_audit || {};
-  const uacDiff = env.uac_host && env.aac_host && env.uac_host !== env.aac_host;
-  const ctxPills = `<div class="scope-pills" style="margin-top:10px">
-      ${env.ac_model || env.aos_version ? `<span class="scope-pill">AC：<b>${esc(env.ac_model || "Aruba")} / AOS ${esc(env.aos_version || "—")}</b></span>` : ""}
-      ${cluAud.bucket != null ? `<span class="scope-pill">Cluster锚点：<b>Bucket ${esc(cluAud.bucket)} · UAC ${esc(cluAud.uac_host)} · S-UAC ${esc(cluAud.standby_uac || "—")} · AAC ${esc(cluAud.aac_host)}</b></span>` : (uacDiff ? `<span class="scope-pill">双平面：<b>UAC ${esc(env.uac_host)} · AAC ${esc(env.aac_host)}</b></span>` : "")}
-      ${capAud.operational_phy ? `<span class="scope-pill">协商PHY：<b>${esc(capAud.operational_phy)}${capAud.max_capable_phy ? ` (网卡上限 ${esc(capAud.max_capable_phy)})` : ""}</b></span>` : ""}
-      ${ctx.forwarding_mode ? `<span class="scope-pill">转发模式：<b>${esc(ctx.forwarding_mode)}</b></span>` : ""}
-      ${env.command_success_rate_pct != null ? `<span class="scope-pill">命令成功率：<b>${esc(env.command_success_rate_pct)}%</b></span>` : ""}
-      ${ctx.essid ? `<span class="scope-pill">SSID：<b>${esc(ctx.essid)}</b></span>` : ""}
-      ${ctx.essid || ctx.auth_type ? `<span class="scope-pill">认证：<b>${esc(ctx.auth_type || "Open/未指定")}</b></span>` : ""}
-      ${ctx.role ? `<span class="scope-pill">Role：<b>${esc(ctx.role)}</b></span>` : ""}
-      ${ctx.vlan ? `<span class="scope-pill">VLAN：<b>${esc(ctx.vlan)}</b></span>` : ""}
-      ${ctx.band ? `<span class="scope-pill">频段：<b>${esc(ctx.band)}</b></span>` : ""}
-      ${ctx.ip ? `<span class="scope-pill">IP：<b>${esc(ctx.ip)}</b></span>` : ""}
-    </div>`;
+  const topoCard = renderClusterTopology(
+    cluAud.uac_host || env.uac_host || (a.meta || {}).user_host || (a.meta || {}).host,
+    cluAud.aac_host || env.aac_host || (a.meta || {}).host,
+    (a.meta || {}).ap || m.ap,
+    cluAud.standby_uac,
+    cluAud.bucket,
+    env.aos_version
+  );
 
+  // 仅当历史数据存在有效 Ping 回包且未禁用时才展示（杜绝 Nonems 与 100% 禁 Ping 假卡片）
   let pingCard = "";
-  if (pp.available) {
+  if (pp.available && !pp.disabled) {
     const acs = pp.ac || {}, cs = pp.client || {};
-    if (pp.icmp_blocked) {
-      pingCard = `<div class="card"><h2>双路延迟实测（ICMP Ping）</h2><div class="mut">有线至 AC(${esc(pp.ac_host)}) 均值 <b>${esc(acs.avg_ms)}ms</b> / P95 ${esc(acs.p95_ms)}ms / 丢包 ${esc(acs.loss_pct)}% · 终端 ${esc(pp.victim_ip)} <b>ICMP 无响应（终端禁 Ping 或运维网段至用户 VLAN 隔离/NAT）</b></div></div>`;
-    } else if (cs.sent) {
-      pingCard = `<div class="card"><h2>双路并发延迟实测（有线至 AC 基线 vs 终端无线端到端）</h2><div class="scope-pills">
-        <span class="scope-pill">AC 基线(${esc(pp.ac_host)})：<b>${esc(acs.avg_ms)}ms</b> (P95 ${esc(acs.p95_ms)}ms · 丢包 ${esc(acs.loss_pct)}%)</span>
-        <span class="scope-pill">终端(${esc(pp.victim_ip)})：最低 <b>${esc(cs.min_ms)}ms</b> · 均值 <b>${esc(cs.avg_ms)}ms</b> · P95 <b>${esc(cs.p95_ms)}ms</b> · 抖动 <b>${esc(cs.jitter_ms)}ms</b> · 丢包 <b>${esc(cs.loss_pct)}%</b></span>
-        <span class="scope-pill">无线附加 P95：<b>${esc(pp.wifi_delta_p95_ms)}ms</b></span>
+    const hasValid = (acs.recv || 0) > 0 || (cs.recv || 0) > 0;
+    const fms = v => v != null ? `${v}ms` : "—";
+    if (hasValid && cs.sent) {
+      pingCard = `<div class="card"><h2>历史双路延迟实测</h2><div class="scope-pills">
+        <span class="scope-pill">AC 基线(${esc(pp.ac_host)})：<b>${fms(acs.avg_ms)}</b> (P95 ${fms(acs.p95_ms)} · 丢包 ${esc(acs.loss_pct)}%)</span>
+        <span class="scope-pill">终端(${esc(pp.victim_ip)})：最低 <b>${fms(cs.min_ms)}</b> · 均值 <b>${fms(cs.avg_ms)}</b> · P95 <b>${fms(cs.p95_ms)}</b> · 抖动 <b>${fms(cs.jitter_ms)}</b> · 丢包 <b>${esc(cs.loss_pct)}%</b></span>
+        <span class="scope-pill">无线附加 P95：<b>${fms(pp.wifi_delta_p95_ms)}</b></span>
       </div></div>`;
     }
   }
-  const auditCard = csum.length ? `<div class="card"><h2>本次采集命令与 AC 来源清单 <span class="mut" style="font-size:12px;font-weight:400">（共 ${csum.length} 类只读命令 · 涉及 AC：${esc([...new Set(csum.map(x => x.host).filter(Boolean))].join(", "))}）</span></h2>
+
+  const auditCard = csum.length ? `<div class="card"><h2>本次采集命令与 AC 来源清单 <span class="mut" style="font-size:12px;font-weight:400">（共 ${csum.length} 类只读命令 · 命令成功率 ${env.command_success_rate_pct != null ? env.command_success_rate_pct + "%" : "—"} · 涉及 AC：${esc([...new Set(csum.map(x => x.host).filter(Boolean))].join(", "))}）</span></h2>
       <div class="tbl-wrap"><table><thead><tr><th>阶段</th><th>目标 AC</th><th>只读命令 (show)</th><th>状态</th><th>次数</th><th>平均耗时</th><th>数据清洗与说明</th></tr></thead><tbody>
       ${csum.map(c => { const st = c.status || "ok"; const stTxt = { ok: "成功", empty: "0字节降级", skipped: "已清洗跳过", error: "失败", blocked: "安全拦截" }[st] || st; return `<tr><td>${esc(c.stage)}</td><td>${esc(c.host)}</td><td>${esc(c.cmd)}</td><td>${esc(stTxt)}</td><td>×${esc(c.count || 1)}</td><td>${esc(c.avg_ms || 0)}ms</td><td>${esc(c.note || "—")}</td></tr>`; }).join("")}
       </tbody></table></div></div>` : "";
@@ -464,15 +809,18 @@ function viewDone(d) {
       <div class="health-bar${barCls}"></div>
       <div class="vt">${esc(diag.headline || "已完成")}
         <span class="pill-info">${esc(LAYER_TXT[diag.primary_layer] || diag.primary_layer)} · 置信度 ${esc(diag.confidence)}</span></div>
-      ${diag.causal_chain ? `<div class="causal-bar"><b>因果链推导：</b>${esc(diag.causal_chain)}</div>` : ""}
+      ${diag.causal_chain ? `<div class="causal-bar"><b>因果链推导 (Causal Interpretation)：</b>${esc(diag.causal_chain)}</div>` : ""}
       ${tv.note ? `<div class="vd" style="margin-top:6px">${esc(tv.note)}</div>` : ""}
-      ${ctxPills}
+      ${evChainHtml}
     </div>
+    ${topoCard}
+    ${renderClientProfileCard(cp)}
     ${playbookCard}
     ${pingCard}
     <div class="layers-grid">${layerCards}</div>
+    ${renderRoamingTimelineCard(rc)}
     ${tv.series && tv.series.length ? `<div class="card">
-      <h2>空口微突发与卡顿打点闭环时间轴 <span class="mut" style="font-size:12px;font-weight:400">（青蓝面积=1s Busy · Aruba 橙虚线=100ms 微突发峰值 · 红线=打点）</span></h2>
+      <h2>空口微突发时间轴${le.length ? "与卡顿打点闭环" : ""} <span class="mut" style="font-size:12px;font-weight:400">（青蓝面积=1s Busy · Aruba 橙虚线=100ms 微突发峰值${le.length ? " · 红线=打点" : ""}）</span></h2>
       ${renderTimelineSvg(tv.series, le)}
       ${le.length ? `<div style="margin-top:12px" class="tbl-wrap"><table><thead><tr><th>打点时间</th><th>最近轮次</th><th>CH_BUSY</th><th>微突发峰值</th><th>终端RTT / 附加</th><th>下/上行重传</th><th>队列丢包</th><th>打点闭环结论</th></tr></thead><tbody>
         ${le.map(x => { const sn = x.snapshot || {}; const pingCol = sn.ping_client_ms != null ? `${sn.ping_client_ms}ms / +${sn.ping_wifi_delta_ms != null ? sn.ping_wifi_delta_ms : "—"}ms` : "—"; const retCol = `${sn.victim_tx_retry_pct != null ? sn.victim_tx_retry_pct + "%" : "—"} / ${sn.victim_rx_retry_pct != null ? sn.victim_rx_retry_pct + "%" : "—"}`; return `<tr class="${x.wifi_correlated ? "hot" : ""}"><td>${esc(x.iso)}</td><td>R${esc(x.nearest_round)} (±${esc(x.offset_s)}s)</td><td>${esc(sn.radio_busy_1s)}%</td><td>${esc(sn.radio_microburst_max)}%</td><td>${esc(pingCol)}</td><td>${esc(retCol)}</td><td>${esc((sn.victim_wmm_drops || 0) + (sn.victim_retry_drops || 0))} / ${esc(sn.victim_ps_timeouts || 0)}</td><td>${esc(x.correlation_verdict || "—")}</td></tr>`; }).join("")}
@@ -669,10 +1017,20 @@ function renderTabBody(a, tab) {
 }
 
 function bindDoneTabs(d) {
-  document.querySelectorAll(".tab-btn").forEach(b => b.addEventListener("click", () => {
-    curTab = b.dataset.tab;
+  const switchTab = tab => {
+    curTab = tab;
     document.querySelectorAll(".tab-btn").forEach(x => x.classList.toggle("active", x.dataset.tab === curTab));
-    $("#tab-body").innerHTML = renderTabBody(d.analysis, curTab);
+    const tb = $("#tab-body");
+    if (tb) tb.innerHTML = renderTabBody(d.analysis, curTab);
+  };
+  document.querySelectorAll(".tab-btn").forEach(b => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+  document.querySelectorAll(".layer-card.clickable").forEach(c => c.addEventListener("click", () => {
+    const t = c.dataset.jumpTab;
+    if (t) {
+      switchTab(t);
+      const tb = $("#tab-body");
+      if (tb) tb.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
   }));
 }
 
@@ -697,7 +1055,7 @@ async function renderHistory() {
   if (!ts.length) {
     main.innerHTML = `<div class="wrap"><h1>任务历史</h1>
       <div class="empty"><svg viewBox="0 0 24 24" width="54" height="54" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M3 6h18M3 12h18M3 18h12"/></svg>
-      <div>还没有任务。点击左侧「新建取证 / 导入」开始。</div></div></div>`;
+      <div>还没有任务。点击左侧「新建无线取证」或「离线 JSON 复盘」开始。</div></div></div>`;
     return;
   }
   main.innerHTML = `<div class="wrap"><h1>任务历史</h1>

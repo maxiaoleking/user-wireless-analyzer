@@ -1,5 +1,5 @@
 #!/bin/bash
-# 构建通用 Windows 10/11 (x64) 零依赖自包含安装包: 空口归因-4.0.1-Win10-x64.zip
+# 构建通用 Windows 10/11 (x64) 零依赖自包含安装包: 空口归因-4.1.0-Win10-x64.zip
 # 可直接在 macOS 上交叉打包，目标 Win10 电脑无需安装 Python、无需联网、无需管理员权限
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -9,7 +9,7 @@ WIN_PYVER="3.12.8"
 WIN_ZIP="python-${WIN_PYVER}-embed-amd64.zip"
 WIN_URL="https://www.python.org/ftp/python/${WIN_PYVER}/${WIN_ZIP}"
 STAGE="$B/win10/空口归因-Win10"
-OUT_ZIP="$B/空口归因-4.0.1-Win10-x64.zip"
+OUT_ZIP="$B/空口归因-4.1.0-Win10-x64.zip"
 
 mkdir -p "$B/cache"
 
@@ -32,7 +32,7 @@ python312.zip
 import site
 PTH
 
-echo "[3/7] 同步纯 Python 依赖 (openpyxl) 与 v4.0.1 全量业务代码"
+echo "[3/7] 同步纯 Python 依赖 (openpyxl) 与 v4.1.0 全量业务代码"
 if [ ! -d "$B/pydeps/openpyxl" ]; then
   echo "ERROR: 缺少 $B/pydeps/openpyxl，请先安装 openpyxl 到 $B/pydeps" >&2
   exit 1
@@ -146,7 +146,7 @@ for ps in ("install.ps1", "uninstall.ps1"):
 # 6. Win10 安装与使用说明.txt
 readme_win = """\
 ======================================================================
-  空口归因 v4.0.1 · Windows 10 / 11 通用版安装与使用说明
+  空口归因 v4.1.0 · Windows 10 / 11 通用版安装与使用说明
   Aruba AOS8 全栈 6 维只读无线故障取证工具 (零配置下发 / show-only)
 ======================================================================
 

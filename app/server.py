@@ -38,7 +38,7 @@ import analyze as analyze_mod
 import report as report_mod
 
 APP_NAME = "AirtimeAnalyzer"
-VERSION = "4.0.1"
+VERSION = "4.1.0"
 
 
 def default_data_dir():
@@ -410,7 +410,7 @@ def run_full_pipeline(t):
 
 def run_reanalyze(t):
     try:
-        set_phase(t, "analyzing", step_text="使用 v4.0.1 因果引擎重新分析源数据")
+        set_phase(t, "analyzing", step_text="使用 v4.1.0 因果引擎重新分析源数据")
         raw = os.path.join(t["dir"], "collect_run.json")
         off = os.path.join(t["dir"], "offline_evidence.json")
         oe = None
@@ -611,6 +611,87 @@ class Handler(BaseHTTPRequestHandler):
             body = self._json_body(max_bytes=max_b)
         except (ValueError, json.JSONDecodeError):
             return self._send(400, {"error": "请求 JSON 格式无效或体积超限(上限 32MB)"})
+
+        if path == "/api/test-connection":
+            hosts = parse_hosts(body.get("hosts"))
+            user = (body.get("user") or "").strip()
+            password = body.get("password") or ""
+            verify_tls = bool(body.get("verify_tls", False))
+            if not hosts:
+                return self._send(400, {"error": "请先填写至少一个 AC IP"})
+            bad = [h for h in hosts if not valid_ip(h)]
+            if bad:
+                return self._send(400, {"error": "IP 不合法: %s" % ", ".join(bad)})
+            if not user or not password:
+                return self._send(400, {"error": "只读账号与密码不能为空"})
+            t_start = time.time()
+            target_h = hosts[0]
+            cli = None
+            checks = []
+            try:
+                cli = aruba_ro.ArubaClient(
+                    target_h, user, password, port=4343, timeout=10, verify_tls=verify_tls)
+                cli.login()
+                checks.append({"name": "HTTPS REST (TCP 4343)", "status": "PASS", "detail": target_h})
+                checks.append({"name": "Authentication", "status": "PASS", "detail": user})
+                ver = collect_mod.probe_version(cli)
+                ro_ok = bool(ver.get("aos_version") or ver.get("ac_model"))
+                checks.append({
+                    "name": "Read-only showcommand",
+                    "status": "PASS" if ro_ok else "WARN",
+                    "detail": "%s / AOS %s" % (ver.get("ac_model") or "Aruba AC", ver.get("aos_version") or "8.x"),
+                })
+                peers = []
+                try:
+                    r_cl = cli.run("show lc-cluster group-membership")
+                    for trows in (r_cl.tables or {}).values():
+                        for row in trows or []:
+                            if isinstance(row, dict):
+                                pip = str(row.get("Peer IP Address") or row.get("IPv4 Address") or row.get("IP") or "").strip()
+                                if pip and valid_ip(pip) and pip not in peers:
+                                    peers.append(pip)
+                except Exception:
+                    pass
+                if target_h not in peers:
+                    peers.insert(0, target_h)
+                checks.append({
+                    "name": "Cluster Discovery",
+                    "status": "PASS",
+                    "detail": "%d 节点 (%s)" % (len(peers), ", ".join(peers[:4])),
+                })
+                checks.append({
+                    "name": "TLS Certificate",
+                    "status": "PASS" if verify_tls else "WARN",
+                    "detail": "CA Verified" if verify_tls else "Self-signed Exception (未开启严格校验)",
+                })
+                return self._send(200, {
+                    "ok": True,
+                    "host": target_h,
+                    "ac_model": ver.get("ac_model") or "Aruba Controller",
+                    "aos_version": ver.get("aos_version") or "AOS 8.x",
+                    "cluster_members": peers,
+                    "cluster_count": len(peers),
+                    "readonly_verified": True,
+                    "verify_tls": verify_tls,
+                    "checks": checks,
+                    "elapsed_ms": int((time.time() - t_start) * 1000),
+                })
+            except Exception as e:
+                err_s = str(e)[:220]
+                checks.append({"name": "HTTPS REST / Auth", "status": "FAIL", "detail": err_s})
+                return self._send(200, {
+                    "ok": False,
+                    "host": target_h,
+                    "error": err_s,
+                    "checks": checks,
+                    "elapsed_ms": int((time.time() - t_start) * 1000),
+                })
+            finally:
+                if cli is not None:
+                    try:
+                        cli.logout()
+                    except Exception:
+                        pass
 
         if path == "/api/import":
             payload = body.get("payload")

@@ -68,8 +68,8 @@ cp -R "$APP" "$DMGROOT/"
 cp 安装说明.md "$DMGROOT/"
 ln -s /Applications "$DMGROOT/Applications"
 hdiutil create -volname "空口归因" -srcfolder "$DMGROOT" -ov -format UDZO \
-  "$B/空口归因-4.0.1.dmg" >/dev/null
+  "$B/空口归因-4.1.0.dmg" >/dev/null
 
 echo "DONE"
 echo "  App: $APP"
-echo "  DMG: $B/空口归因-4.0.1.dmg"
+echo "  DMG: $B/空口归因-4.1.0.dmg"

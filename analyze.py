@@ -908,12 +908,20 @@ def analyze(path, hog_share=30.0, min_airtime_pct=1.0, verbose=True,
     out["lag_event_correlations"] = _correlate_events(
         meta.get("events") or [], snaps, out.get("target_victim"), out["radio"],
         ping_probe=out["ping_summary"])
+    out["ping_round_correlation"] = _correlate_ping_with_rounds(
+        out["ping_summary"], snaps, out.get("target_victim"))
 
     out["client_context"] = _derive_client_context(meta, out.get("target_victim"))
     out["access_forensics"] = _decode_access_forensics(
         meta, out.get("client_evidence"), out["client_context"], out["datapath_summary"])
     out["capability_audit"], out["cluster_anchor_audit"] = _build_capability_and_cluster_audit(
         meta, out.get("target_victim"), out["client_context"])
+    out["client_info_fallback"] = _analyze_client_info_fallback(meta)
+    out["client_profile"] = _build_client_identity_profile(
+        meta, out.get("client_evidence"), out.get("target_victim"), out["capability_audit"],
+        out["client_context"], client_info_fb=out["client_info_fallback"])
+    out["roaming_chain"] = _build_roaming_chain(
+        meta, out.get("client_evidence"), s0["ts"], s1["ts"], out["capability_audit"])
     out["command_summary"] = _build_command_summary(meta, out)
     out["env_info"] = _build_env_info(meta, out["command_summary"])
 
@@ -945,6 +953,7 @@ def _classify_airtime_attribution(pr, min_airtime_pct=1.0):
     intf_pk = pr.get("interference_peak_pct")
     cca_our = pr.get("cca_our_bss_avg_pct")
     cca_other = pr.get("cca_other_bss_avg_pct")
+    cca_intf_avg = pr.get("cca_interference_avg_pct")
     rs_tm = pr.get("rs_tm_avg")
     n_strong = pr.get("n_strong_fresh_neighbors") or 0
     n_prisec = pr.get("n_pri_sec_collisions") or 0
@@ -961,12 +970,15 @@ def _classify_airtime_attribution(pr, min_airtime_pct=1.0):
     nf_s = ("，底噪 %sdBm" % nf) if nf is not None else ""
     cca_parts = []
     if cca_our is not None:
-        cca_parts.append("本BSS %.0f%%" % cca_our)
+        cca_parts.append("本BSS %.1f%%" % cca_our)
     if cca_other is not None:
-        cca_parts.append("他BSS %.0f%%" % cca_other)
-    if intf_pk is not None:
-        cca_parts.append("非Wi-Fi干扰 %s%%" % intf_pk)
-    cca_s = ("，CCA(%s)" % "/".join(cca_parts)) if cca_parts else ""
+        cca_parts.append("他BSS %.1f%%" % cca_other)
+    if cca_intf_avg is not None:
+        cca_parts.append("非Wi-Fi %.1f%%" % cca_intf_avg)
+    elif intf_pk is not None:
+        cca_parts.append("非Wi-Fi峰值 %s%%" % intf_pk)
+    cca_pk_note = ("，非Wi-Fi峰值 %s%%" % intf_pk) if (cca_intf_avg is not None and intf_pk is not None and intf_pk > cca_intf_avg + 2) else ""
+    cca_s = ("，CCA均值(%s%s)" % ("/".join(cca_parts), cca_pk_note)) if cca_parts else ""
     base_txt = ("Channel Busy 均值 %.1f%%（P95 %s，100ms 微突发峰值 %s%s%s，样本 %d 轮），本 AP 数据空口 %.2f%%"
                 % (cb, p95_s, mb_s, nf_s, cca_s, n_smp, own_r))
 
@@ -984,7 +996,11 @@ def _classify_airtime_attribution(pr, min_airtime_pct=1.0):
     if cb >= 20.0 and own_r >= 5.0:
         return "MIXED_CONGESTION", "INTERNAL_AND_OBSS", base_txt + "；本 AP 负载与信道总占用均偏高，方向指向内外混合拥塞。"
 
-    is_ext_busy = (cb >= 25.0 and own_r < 5.0) or (cb >= 15.0 and own_r < 2.0)
+    is_ext_busy = (
+        (cb >= 30.0 and own_r < 5.0)
+        or (cb >= 25.0 and own_r < 2.0)
+        or (cb >= 20.0 and own_r < 2.0 and cca_other is not None and cca_other >= 18.0)
+    )
     if is_ext_busy or high_nf or high_cca_intf:
         if high_nf or high_cca_intf or (high_phy_err and n_strong == 0):
             return ("EXTERNAL_CONGESTION", "NON_WIFI_L1",
@@ -1004,7 +1020,7 @@ def _classify_airtime_attribution(pr, min_airtime_pct=1.0):
             return ("EXTERNAL_CONGESTION", "SSID_BLOAT",
                     base_txt + "；单射频挂载 %d 个 VAP（管理帧占比 %s%%），低速信标与 Probe 响应空口税过重。"
                     % (vaps_cnt, mgmt_pct if mgmt_pct is not None else (rs_tm if rs_tm is not None else "?")))
-        if n_strong > 0:
+        if n_strong > 0 and (cca_other is None or cca_other >= 12.0):
             return ("EXTERNAL_CONGESTION", "COCHANNEL_CCI",
                     base_txt + "；检出 %d 个强信号同频 Wi-Fi 邻居 AP，指向标准同频 OBSS 空口争用(CCI)。" % n_strong)
         return ("EXTERNAL_CONGESTION", "UNMONITORED_EXTERNAL",
@@ -1159,8 +1175,18 @@ _MONTHS = {m: i + 1 for i, m in enumerate(
 
 
 def _trail_ts(s, ref_year, ref_ts, clock_offset_s=0.0, ac_wall_offset_s=None):
-    """将 Aruba trail-info 时间戳 ('Dec 8 14:22:01') 转为精确 epoch，支持跨时区离线确定性回放。"""
-    m = re.match(r"^([A-Za-z]{3})\s+(\d+)\s+(\d+):(\d+):(\d+)$", (s or "").strip())
+    """将 Aruba 时间戳 ('Dec 8 14:22:01' 或 '2026-12-01 18:49:10') 转为精确 epoch，支持跨时区离线确定性回放。"""
+    st = (s or "").strip()
+    m_iso = re.match(r"^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})$", st)
+    if m_iso:
+        yr, mon, day, hh, mm, ss = (int(g) for g in m_iso.groups())
+        try:
+            if ac_wall_offset_s is not None:
+                return float(calendar.timegm((yr, mon, day, hh, mm, ss, 0, 0, 0))) - ac_wall_offset_s
+            return datetime.datetime(yr, mon, day, hh, mm, ss).timestamp() - clock_offset_s
+        except (ValueError, OSError):
+            return None
+    m = re.match(r"^([A-Za-z]{3})\s+(\d+)\s+(\d+):(\d+):(\d+)$", st)
     if not m or m.group(1) not in _MONTHS:
         return None
     mon, day = _MONTHS[m.group(1)], int(m.group(2))
@@ -1188,7 +1214,7 @@ def _ev_phase(ev, ref_year, ref_ts, clock_offset_s=0.0, ac_wall_offset_s=None):
     out = {"iso": ev.get("iso")}
     u = cmds.get("user_mac") or {}
     urows = [{k: r.get(k) for k in
-              ("IP", "Role", "Profile", "Auth", "Age(d:h:m)", "AP name",
+              ("MAC", "IP", "Name", "Host Name", "Role", "Profile", "Auth", "Age(d:h:m)", "AP name",
                "User Type", "Type", "Essid/Bssid/Phy")}
              for r in (u.get("rows") or [])]
     has_ipv4 = any(IPV4_RE.match((r.get("IP") or "").strip())
@@ -1207,8 +1233,9 @@ def _ev_phase(ev, ref_year, ref_ts, clock_offset_s=0.0, ac_wall_offset_s=None):
                     "epoch": _trail_ts(r.get("Timestamp"), ref_year, ref_ts,
                                        clock_offset_s, ac_wall_offset_s)}
                    for r in tabs.get("Deauth Reason") or []],
-        "mobility": [{"ap": r.get("AP-name"), "bssid": r.get("BSSID"),
+        "mobility": [{"ap": r.get("AP-name") or r.get("AP Name") or r.get("AP"), "bssid": r.get("BSSID"),
                       "essid": r.get("ESSID"),
+                      "rssi": gi(r, ["RSSI", "Signal", "SNR"]),
                       "ts": r.get("Timestamp"),
                       "epoch": _trail_ts(r.get("Timestamp"), ref_year, ref_ts,
                                          clock_offset_s, ac_wall_offset_s)}
@@ -1268,14 +1295,37 @@ def _client_evidence(meta, t0, t1, ac_clock=None, clock_offset_s=0.0):
     ce["n_deauth_total"] = len(tr.get("deauth") or [])
     ce["n_roam_total"] = len(tr.get("mobility") or [])
 
-    # 检测乒乓漫游 (A -> B -> A)
-    mob_aps = [r.get("ap") or r.get("bssid") for r in (tr.get("mobility") or [])[:8] if (r.get("ap") or r.get("bssid"))]
-    ping_pong = False
-    for idx in range(len(mob_aps) - 2):
-        if mob_aps[idx] == mob_aps[idx + 2] and mob_aps[idx] != mob_aps[idx + 1]:
-            ping_pong = True
-            break
-    ce["ping_pong_roam"] = ping_pong
+    # 为漫游记录解码 BSSID -> (频段/信道)，并检测近期 30 分钟内同 AP 跨频段/相邻 AP 乒乓漫游
+    bss_tbl = meta.get("bss_table") or {}
+    mob_all = tr.get("mobility") or []
+    for r in mob_all:
+        b = (r.get("bssid") or "").strip().lower()
+        bi = bss_tbl.get(b)
+        if bi:
+            r["band"] = bi.get("band")
+            r["chan"] = bi.get("chan")
+    recent_roams = [r for r in mob_all if r.get("epoch") and (t0 - 1800) <= r["epoch"] <= (t1 + 5)]
+    ce["recent_roams_30m"] = recent_roams
+
+    def _detect_ping_pong(seq):
+        # 按 BSSID 序列去重相邻重复项后检测 A -> B -> A（同时覆盖跨 AP 乒乓与同 AP 2.4G<->5G 频段乒乓）
+        dedup = []
+        for r in seq:
+            tok = (r.get("bssid") or r.get("ap") or "").strip().lower()
+            if tok and (not dedup or dedup[-1][0] != tok):
+                dedup.append((tok, r))
+        for idx in range(len(dedup) - 2):
+            if dedup[idx][0] == dedup[idx + 2][0] and dedup[idx][0] != dedup[idx + 1][0]:
+                same_ap = (dedup[idx][1].get("ap") and dedup[idx][1].get("ap") == dedup[idx + 1][1].get("ap"))
+                return True, bool(same_ap), [dedup[idx][1], dedup[idx + 1][1]]
+        return False, False, []
+
+    pp_all, _, _ = _detect_ping_pong(mob_all[:12])
+    pp_rec, pp_same_ap, pp_pair = _detect_ping_pong(recent_roams)
+    ce["ping_pong_roam"] = pp_all
+    ce["recent_ping_pong_roam"] = pp_rec
+    ce["recent_ping_pong_same_ap"] = pp_same_ap
+    ce["recent_ping_pong_pair"] = pp_pair
 
     u_end = (ce.get("end") or {}).get("user") or {}
     u_start = (ce.get("start") or {}).get("user") or {}
@@ -1564,6 +1614,94 @@ def _target_victim(vmac, rows, snaps, per_radio, radio_info, dt, min_airtime_pct
     return tv
 
 
+def _correlate_ping_with_rounds(ping_probe, snaps, tv):
+    """时间轴交叉验证：将带时间戳的 Ping 样本对齐到每轮快照的 Power-save 状态与 100ms 微突发峰值。
+    用实测分轮对照直接证实/证伪“省电阶跃延迟”与“微突发致延迟”，消除无时间对齐的猜测。"""
+    out = {
+        "available": False, "ps_correlated": False, "mb_anti_correlated": False,
+        "ps_rtt_avg": None, "ps_rtt_n": 0, "awake_rtt_avg": None, "awake_rtt_n": 0,
+        "mb_high_rtt_avg": None, "mb_high_n": 0, "mb_low_rtt_avg": None, "mb_low_n": 0,
+    }
+    psamples = (ping_probe or {}).get("samples") or []
+    vmac = (tv or {}).get("mac")
+    rd = str((tv or {}).get("radio")) if (tv and tv.get("radio") is not None) else None
+    if not psamples or not snaps or not vmac:
+        return out
+
+    # 构建每轮 (ts, is_ps, mb_max)
+    round_pts = []
+    for s in snaps:
+        sts = s.get("ts")
+        if sts is None:
+            continue
+        c_row = next((r for r in ((s.get("client_table") or {}).get("rows") or [])
+                      if (r.get("mac") or "").lower() == vmac), None)
+        ps_st = str((c_row or {}).get("ps_state") or "").strip().lower()
+        is_ps = None
+        if ps_st:
+            is_ps = ("awake" not in ps_st and "active" not in ps_st)
+        mb_max = None
+        if rd is not None:
+            rk = ((s.get("radios") or {}).get(rd) or {}).get("kv") or {}
+            mb_pts = _parse_int_list(rk.get("Ch Busy perct @ beacon intvl"))
+            if mb_pts:
+                mb_max = max(mb_pts)
+        round_pts.append((sts, is_ps, mb_max))
+
+    if len(round_pts) < 2:
+        return out
+    dts = [round_pts[i][0] - round_pts[i - 1][0] for i in range(1, len(round_pts)) if round_pts[i][0] > round_pts[i - 1][0]]
+    half_win = max(3.5, (sum(dts) / len(dts)) * 0.6) if dts else 4.0
+
+    ps_vals, awake_vals, mb_hi_vals, mb_lo_vals = [], [], [], []
+    for smp in psamples:
+        pts = smp.get("ts")
+        cms = smp.get("client_ms")
+        if pts is None or cms is None:
+            continue
+        nearest = min(round_pts, key=lambda x: abs(x[0] - pts))
+        if abs(nearest[0] - pts) > half_win:
+            continue
+        _, is_ps, mb_max = nearest
+        if is_ps is True:
+            ps_vals.append(float(cms))
+        elif is_ps is False:
+            awake_vals.append(float(cms))
+        if mb_max is not None:
+            if mb_max >= 35:
+                mb_hi_vals.append(float(cms))
+            elif mb_max <= 20:
+                mb_lo_vals.append(float(cms))
+
+    out["available"] = bool(ps_vals or awake_vals or mb_hi_vals or mb_lo_vals)
+    if ps_vals:
+        out["ps_rtt_avg"] = round(sum(ps_vals) / len(ps_vals), 1)
+        out["ps_rtt_n"] = len(ps_vals)
+    if awake_vals:
+        out["awake_rtt_avg"] = round(sum(awake_vals) / len(awake_vals), 1)
+        out["awake_rtt_n"] = len(awake_vals)
+    if mb_hi_vals:
+        out["mb_high_rtt_avg"] = round(sum(mb_hi_vals) / len(mb_hi_vals), 1)
+        out["mb_high_n"] = len(mb_hi_vals)
+    if mb_lo_vals:
+        out["mb_low_rtt_avg"] = round(sum(mb_lo_vals) / len(mb_lo_vals), 1)
+        out["mb_low_n"] = len(mb_lo_vals)
+
+    # Power-save 轮显著高于 Awake 轮且 Awake 轮基本恢复正常 -> 省电休眠阶跃延迟实证
+    if (out["ps_rtt_n"] >= 3 and out["awake_rtt_n"] >= 3
+            and out["ps_rtt_avg"] >= 30.0
+            and out["awake_rtt_avg"] <= 22.0
+            and out["ps_rtt_avg"] >= out["awake_rtt_avg"] * 1.8):
+        out["ps_correlated"] = True
+
+    # 高微突发轮次 Ping 反而很低(<=20ms)且低于低微突发轮 -> 反证微突发非本次延迟诱因
+    if (out["mb_high_n"] >= 2 and out["mb_low_n"] >= 3
+            and out["mb_high_rtt_avg"] <= 20.0
+            and out["mb_high_rtt_avg"] <= out["mb_low_rtt_avg"] * 0.85):
+        out["mb_anti_correlated"] = True
+    return out
+
+
 def _correlate_events(events, snaps, tv, radio_info, ping_probe=None):
     """将用户现场点击的『★ 标记此刻游戏卡顿』对齐到空口微突发、重传与双路 RTT，并给出闭环归因标签。"""
     if not events or not snaps:
@@ -1783,10 +1921,354 @@ def _build_command_summary(meta, o):
     return rows
 
 
+_OUI_VENDORS = {
+    "00:03:93": "Apple", "00:1b:63": "Apple", "00:25:00": "Apple", "28:cf:e9": "Apple",
+    "3c:15:c2": "Apple", "40:cb:c0": "Apple", "5c:f9:38": "Apple", "60:f8:1d": "Apple",
+    "70:56:81": "Apple", "78:31:c1": "Apple", "84:38:35": "Apple", "88:66:5a": "Apple",
+    "a4:83:e7": "Apple", "ac:bc:32": "Apple", "bc:d0:74": "Apple", "d0:81:7a": "Apple",
+    "dc:a9:04": "Apple", "f0:18:98": "Apple", "f4:5c:89": "Apple", "00:17:f2": "Apple",
+    "00:15:00": "Intel", "00:1b:77": "Intel", "00:21:6a": "Intel", "00:24:d7": "Intel",
+    "18:5e:0f": "Intel", "34:02:86": "Intel", "3c:a9:f4": "Intel", "48:51:b7": "Intel",
+    "5c:e0:c5": "Intel", "68:05:ca": "Intel", "7c:7a:91": "Intel", "80:86:f2": "Intel",
+    "84:a9:3e": "Intel", "94:65:9c": "Intel", "a0:88:b4": "Intel", "b4:b6:76": "Intel",
+    "c8:21:58": "Intel", "d4:3d:7e": "Intel", "dc:53:60": "Intel", "e0:94:67": "Intel",
+    "f4:8c:50": "Intel", "f8:16:54": "Intel", "fc:f8:ae": "Intel",
+    "00:1e:10": "Huawei", "00:25:9e": "Huawei", "24:09:95": "Huawei", "28:6e:d4": "Huawei",
+    "48:46:fb": "Huawei", "54:25:ea": "Huawei", "70:8c:b6": "Huawei", "88:ce:fa": "Huawei",
+    "ac:cf:85": "Huawei", "c8:d1:5e": "Huawei", "e0:24:7f": "Huawei", "f4:cb:52": "Huawei",
+    "00:9e:c8": "Xiaomi", "0c:1d:af": "Xiaomi", "14:f6:5a": "Xiaomi", "28:6c:07": "Xiaomi",
+    "34:80:b3": "Xiaomi", "50:64:2b": "Xiaomi", "64:09:80": "Xiaomi", "78:11:dc": "Xiaomi",
+    "8c:be:be": "Xiaomi", "98:fa:e3": "Xiaomi", "b0:e2:35": "Xiaomi", "d4:97:0b": "Xiaomi",
+    "f0:b4:29": "Xiaomi", "f8:a4:5f": "Xiaomi",
+    "00:12:fb": "Samsung", "00:21:19": "Samsung", "14:f4:2a": "Samsung", "30:07:4d": "Samsung",
+    "50:01:bb": "Samsung", "78:47:1d": "Samsung", "84:25:db": "Samsung", "a0:cc:2b": "Samsung",
+    "bc:72:b1": "Samsung", "c4:42:02": "Samsung", "e4:58:b8": "Samsung", "f0:25:b7": "Samsung",
+    "1c:77:f6": "OPPO", "2c:5b:b8": "OPPO", "68:3e:34": "OPPO", "a4:3b:fa": "OPPO",
+    "04:d1:3a": "vivo", "38:78:62": "vivo", "74:51:ba": "vivo", "c0:e4:34": "vivo",
+    "94:65:2d": "OnePlus", "c0:ee:fb": "OnePlus",
+    "00:0c:29": "VMware", "00:50:56": "VMware",
+    "00:1b:8b": "Aruba/HPE", "24:de:c6": "Aruba/HPE", "6c:f3:7f": "Aruba/HPE",
+    "94:b4:0f": "Aruba/HPE", "9c:1c:12": "Aruba/HPE", "d8:c7:c8": "Aruba/HPE",
+    "00:1a:11": "Google", "3c:5a:b4": "Google", "54:60:09": "Google", "f4:f5:d8": "Google",
+    "18:fe:34": "Espressif (IoT)", "24:0a:c4": "Espressif (IoT)", "30:ae:a4": "Espressif (IoT)",
+    "a4:cf:12": "Espressif (IoT)", "cc:50:e3": "Espressif (IoT)",
+    "00:0e:c6": "ASIX", "00:e0:4c": "Realtek", "08:00:27": "VirtualBox",
+    "00:15:5d": "Microsoft", "28:18:78": "Microsoft", "7c:1e:52": "Microsoft",
+    "00:14:22": "Dell", "18:03:73": "Dell", "f8:bc:12": "Dell",
+    "00:21:cc": "Lenovo", "28:d2:44": "Lenovo", "54:ee:75": "Lenovo", "98:fa:9b": "Lenovo",
+    "00:1c:c4": "HP", "3c:d9:2b": "HP", "94:57:a5": "HP",
+}
+
+
+def _lookup_oui_vendor(mac):
+    m = (mac or "").strip().lower()
+    if not re.match(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$", m):
+        return "Unknown"
+    prefix = m[:8]
+    if prefix in _OUI_VENDORS:
+        return _OUI_VENDORS[prefix]
+    # IEEE 802 本地管理位 (第 1 字节次低位为 1，即第二位十六进制为 2/6/a/e) -> 现代手机/PC 随机隐私 MAC
+    if m[1] in ("2", "6", "a", "e"):
+        return "随机 MAC (Locally Administered)"
+    return "Unknown"
+
+
+_CHIPSET_GENERIC_OUIS = {"00:50:f2", "00:90:4c", "00:10:18", "50:6f:9a"}
+
+
+def _analyze_client_info_fallback(meta):
+    """汇总按需采集的 `show ap debug client-info client-mac <MAC>`（start/end 双快照计算精确窗口增量）。"""
+    ci_s = meta.get("client_info_start") or {}
+    ci_e = meta.get("client_info_end") or {}
+    has_s = bool(ci_s.get("available"))
+    has_e = bool(ci_e.get("available"))
+    if not has_s and not has_e:
+        return {"available": False}
+    latest = ci_e if has_e else ci_s
+    out = {
+        "available": True,
+        "mode": "window_delta" if (has_s and has_e) else "snapshot_only",
+        "smoothed_rssi": latest.get("smoothed_rssi"),
+        "per_ant_avg_rssi": latest.get("per_ant_avg_rssi") or [],
+        "per_ant_noise_floor": latest.get("per_ant_noise_floor") or [],
+        "link_bandwidth_mhz": latest.get("link_bandwidth_mhz"),
+        "omi": latest.get("omi") or {},
+        "tx_nrate": latest.get("tx_nrate") or {},
+        "rx_nrate": latest.get("rx_nrate") or {},
+        "flags": latest.get("flags") or [],
+        "ps_active": latest.get("ps_active"),
+        "wnm_bss_transition": latest.get("wnm_bss_transition"),
+        "rrm_supported": latest.get("rrm_supported"),
+        "vendor_ouis": latest.get("vendor_ouis") or [],
+        "idle_s": latest.get("idle_s"),
+        "in_network_s": latest.get("in_network_s"),
+        "deltas": {},
+    }
+    if has_s and has_e:
+        cs = ci_s.get("counters") or {}
+        ce = ci_e.get("counters") or {}
+        deltas = {}
+        for k in ("tx_total_pkts_sent", "tx_pkts_retries", "tx_pkts_retry_exhausted",
+                  "tx_failures", "rx_data_pkts", "rx_total_pkts_retried", "rx_decrypt_failures"):
+            v0, v1 = cs.get(k), ce.get(k)
+            if v0 is not None and v1 is not None and v1 >= v0:
+                deltas[k] = v1 - v0
+        tx_sent = deltas.get("tx_total_pkts_sent") or 0
+        tx_ret = deltas.get("tx_pkts_retries") or 0
+        rx_pkts = deltas.get("rx_data_pkts") or 0
+        rx_ret = deltas.get("rx_total_pkts_retried") or 0
+        out["deltas"] = deltas
+        out["tx_retry_pct"] = round(tx_ret * 100.0 / tx_sent, 1) if tx_sent >= 10 else None
+        out["rx_retry_pct"] = round(rx_ret * 100.0 / rx_pkts, 1) if rx_pkts >= 10 else None
+        out["sample_sufficient"] = (tx_sent >= 10 or rx_pkts >= 10)
+    return out
+
+
+def _build_client_identity_profile(meta, ce=None, tv=None, cap_audit=None, ctx=None, client_info_fb=None):
+    """构建报告顶部 Client Identity Profile（严格区分 Supported / Unsupported / Unknown 三态，绝不将缺失数据误标为不支持）。"""
+    vmac = ((tv or {}).get("mac") or meta.get("victim_mac") or "").strip().lower()
+    if not vmac:
+        return {"available": False}
+
+    ci = client_info_fb if (client_info_fb and client_info_fb.get("available")) else {}
+
+    # 提取 user-table mac 行（优先 end，回退 start）
+    u_row = {}
+    for ph_k in ("end", "start"):
+        rows = ((((ce or {}).get(ph_k) or {}).get("user") or {}).get("rows") or [])
+        for r in rows:
+            if isinstance(r, dict) and (str(r.get("MAC") or r.get("mac") or "").strip().lower() in ("", vmac)):
+                u_row = r
+                break
+        if u_row:
+            break
+
+    # 严格校验 MAC 匹配的 ap_association
+    raw_assoc = meta.get("ap_association") or {}
+    a_row = raw_assoc.get("assoc_row") or {}
+    a_mac = str(a_row.get("mac") or "").strip().lower()
+    assoc_verified = bool(raw_assoc.get("available") and a_row and (not a_mac or a_mac == vmac))
+    op_phy = (raw_assoc.get("operational_phy") or {}) if assoc_verified else {}
+    cap_phy = (raw_assoc.get("max_capable_phy") or {}) if assoc_verified else {}
+    flags_raw = str(raw_assoc.get("flags") or "").strip() if assoc_verified else ""
+    cli_caps = (raw_assoc.get("capabilities") or []) if assoc_verified else []
+
+    bcfg = ((meta.get("ap_bss_detail") or {}).get("bss_config") or {})
+    vap_feats = bcfg.get("target_features") or []
+
+    def _cap_state(flag_ch, feat_label):
+        if assoc_verified and flags_raw:
+            if flag_ch in flags_raw or feat_label in cli_caps:
+                return "Supported"
+            if feat_label in vap_feats:
+                return "Unsupported"
+            return "Unknown"
+        # 驱动层 client-info 兜底（严格仅在明确字段存在时给 Supported/Unsupported）
+        if ci:
+            if flag_ch == "K" and ci.get("rrm_supported") is not None:
+                return "Supported" if ci["rrm_supported"] else "Unsupported"
+            if flag_ch == "V" and ci.get("wnm_bss_transition") is not None:
+                return "Supported" if ci["wnm_bss_transition"] else "Unsupported"
+        return "Unknown"
+
+    status = "Unknown"
+    if tv:
+        if tv.get("status") == "PRESENT":
+            status = "Connected"
+        elif tv.get("status") == "NOT_PRESENT":
+            status = "Disconnected"
+
+    vendor = _lookup_oui_vendor(vmac)
+    if ci and (vendor == "Unknown" or "随机 MAC" in vendor):
+        for o_hex in ci.get("vendor_ouis") or []:
+            ol = o_hex.lower()
+            if ol in _CHIPSET_GENERIC_OUIS:
+                continue
+            v_hit = _OUI_VENDORS.get(ol)
+            if v_hit:
+                vendor = ("%s (随机 MAC 穿透 · IE %s)" % (v_hit, o_hex)) if "随机 MAC" in vendor else ("%s (IE %s)" % (v_hit, o_hex))
+                break
+
+    device_type = str(u_row.get("Type") or "").strip() or "Unknown"
+    hostname = str(u_row.get("Host Name") or "").strip() or "Unknown"
+    username = str(u_row.get("Name") or "").strip() or "Unknown"
+    age = str(u_row.get("Age(d:h:m)") or a_row.get("assoc. time") or "").strip() or "Unknown"
+    phy_str = (op_phy.get("raw") or (ctx or {}).get("phy") or "Unknown")
+
+    omi = ci.get("omi") or {}
+    tx_nr = ci.get("tx_nrate") or {}
+    rx_nr = ci.get("rx_nrate") or {}
+    adv_nss = ("%dss" % cap_phy["nss"]) if cap_phy.get("nss") else "Unknown"
+    neg_nss = ("%dss" % op_phy["nss"]) if op_phy.get("nss") else (
+        ("Tx%d/Rx%dss" % (omi["tx_nss"], omi["rx_nss"])) if (omi.get("tx_nss") and omi.get("rx_nss")) else "Unknown"
+    )
+    rec = (tv or {}).get("record") or {}
+    ht_st = str(rec.get("ht_state") or "")
+    if "Q" in ht_st:
+        cur_nss = "1ss (Static SM-PS)"
+    elif tx_nr.get("nss") and rx_nr.get("nss"):
+        cur_nss = "Tx%d/Rx%dss" % (tx_nr["nss"], rx_nr["nss"])
+    elif op_phy.get("nss"):
+        cur_nss = "%dss" % op_phy["nss"]
+    else:
+        cur_nss = "Unknown"
+
+    adv_w = ("%d MHz" % cap_phy["width_mhz"]) if cap_phy.get("width_mhz") else "Unknown"
+    neg_w = ("%d MHz" % op_phy["width_mhz"]) if op_phy.get("width_mhz") else (
+        ("%d MHz" % ci["link_bandwidth_mhz"]) if ci.get("link_bandwidth_mhz") else "Unknown"
+    )
+    phy_d = rec.get("phy_dist") or {}
+    if op_phy.get("width_mhz") and op_phy["width_mhz"] >= 80 and (phy_d.get("tx_20mhz_pct") or 0) >= 60.0:
+        cur_w = "20 MHz (动态退避 %.0f%%)" % phy_d["tx_20mhz_pct"]
+    elif tx_nr.get("bw_mhz"):
+        cur_w = "%d MHz" % tx_nr["bw_mhz"]
+    else:
+        cur_w = neg_w
+
+    return {
+        "available": True,
+        "mac": vmac,
+        "ip": (ctx or {}).get("ip") or str(u_row.get("IP") or "").strip() or "Unknown",
+        "status": status,
+        "vendor": vendor,
+        "device_type": device_type,
+        "hostname": hostname,
+        "username": username,
+        "age": age,
+        "essid": (ctx or {}).get("essid") or "Unknown",
+        "band": (ctx or {}).get("band") or "Unknown",
+        "phy": phy_str,
+        "advertised_phy": cap_phy.get("raw") or "Unknown",
+        "advertised_nss": adv_nss,
+        "negotiated_nss": neg_nss,
+        "current_nss": cur_nss,
+        "advertised_width": adv_w,
+        "negotiated_width": neg_w,
+        "current_width": cur_w,
+        "dot11k": _cap_state("K", "802.11k"),
+        "dot11v": _cap_state("V", "802.11v(BTM)"),
+        "dot11r": _cap_state("R", "802.11r(FT)"),
+        "dot11w": _cap_state("w", "802.11w(PMF)"),
+        "assoc_verified": assoc_verified,
+        "assoc_mac_mismatch": bool(raw_assoc.get("available") and a_mac and a_mac != vmac),
+        "driver_fallback_used": bool(ci),
+    }
+
+
+def _build_roaming_chain(meta, ce, t0, t1, cap_audit=None):
+    """基于已采集的 trail-info Mobility Trail + user-table mac log 构建结构化漫游事件链（零新增 CLI）：
+    严格区分已观察事实与 Unknown，仅在存在可信成对时间戳时计算漫游间隔，绝不把不相关日志时间差硬算为中断耗时。"""
+    if not ce:
+        return {"available": False, "events": [], "total_roams": 0, "recent_30m_roams": 0,
+                "ping_pong_30m": False, "note": "未指定目标终端"}
+
+    tr = ((ce.get("end") or {}).get("trail") or (ce.get("start") or {}).get("trail") or {})
+    mob = list(tr.get("mobility") or [])
+    if not mob:
+        return {"available": True, "events": [], "total_roams": 0, "recent_30m_roams": 0,
+                "ping_pong_30m": False, "note": "trail-info 历史中无漫游切换记录"}
+
+    # 按时间正序排列（若含 epoch 则按 epoch 排序，否则保持原序反转以从旧到新）
+    if all(r.get("epoch") is not None for r in mob):
+        mob_sorted = sorted(mob, key=lambda r: r["epoch"])
+    else:
+        mob_sorted = list(reversed(mob))
+
+    # 收集 user_log 文本用于核对是否出现 11r FT 或完整认证回退（仅作弱关联佐证）
+    ulog_lines = []
+    for ph_k in ("end", "start"):
+        ul = ((ce.get(ph_k) or {}).get("user_log") or {})
+        ulog_lines.extend(str(x) for x in (ul.get("lines") or []))
+        if ulog_lines:
+            break
+    ulog_blob = "\n".join(ulog_lines)
+    has_ft_log = bool(re.search(r"\b802\.11r\b|\bft[- ]roam|\bfast\s+bss\s+transition", ulog_blob, re.I))
+    has_full_reauth_log = bool(re.search(r"802\.1x|eap-?success|4-way|dot1x", ulog_blob, re.I))
+    cli_caps = (cap_audit or {}).get("client_capabilities") or []
+    vap_feats = (cap_audit or {}).get("vap_features") or []
+
+    def _infer_roam_method():
+        if has_ft_log or ("802.11r(FT)" in cli_caps):
+            return "802.11r FT"
+        if "802.11r(FT)" in vap_feats and cli_caps and "802.11r(FT)" not in cli_caps:
+            return "完整认证回退 (未协商 11r)"
+        if has_full_reauth_log:
+            return "完整认证 (无 FT 证据)"
+        return "Unknown"
+
+    default_method = _infer_roam_method()
+
+    # 构建相邻跳转链: prev -> cur
+    events = []
+    prev = None
+    for r in mob_sorted:
+        cur_ap = r.get("ap") or "Unknown"
+        cur_bssid = r.get("bssid") or "Unknown"
+        cur_band = r.get("band") or "Unknown"
+        cur_chan = r.get("chan") or "Unknown"
+        cur_rssi = r.get("rssi") if r.get("rssi") is not None else (r.get("snr") if r.get("snr") is not None else None)
+        if prev is not None:
+            same_bssid = (
+                (prev.get("bssid") or "").lower() == (r.get("bssid") or "").lower()
+                and (prev.get("bssid") or "") != ""
+            )
+            if not same_bssid:
+                gap_s = None
+                if prev.get("epoch") is not None and r.get("epoch") is not None:
+                    diff = round(r["epoch"] - prev["epoch"], 1)
+                    if diff >= 0:
+                        gap_s = diff
+                same_ap_band = bool(
+                    prev.get("ap") and r.get("ap") and prev["ap"] == r["ap"]
+                    and prev.get("bssid") != r.get("bssid")
+                )
+                in_30m = bool(r.get("epoch") and (t0 - 1800) <= r["epoch"] <= (t1 + 5))
+                events.append({
+                    "ts": r.get("ts") or "Unknown",
+                    "epoch": r.get("epoch"),
+                    "source_ap": prev.get("ap") or "Unknown",
+                    "source_bssid": prev.get("bssid") or "Unknown",
+                    "source_band": prev.get("band") or "Unknown",
+                    "source_chan": prev.get("chan") or "Unknown",
+                    "source_rssi": prev.get("rssi") if prev.get("rssi") is not None else None,
+                    "target_ap": cur_ap,
+                    "target_bssid": cur_bssid,
+                    "target_band": cur_band,
+                    "target_chan": cur_chan,
+                    "target_rssi": cur_rssi,
+                    "interval_since_prev_s": gap_s,
+                    "roam_duration_ms": None,  # trail-info 仅含单点事件时间，绝不伪造中断耗时
+                    "roam_method": default_method,
+                    "same_ap_band_switch": same_ap_band,
+                    "in_recent_30m": in_30m,
+                })
+        prev = r
+
+    return {
+        "available": True,
+        "events": events[-15:],
+        "total_roams": len(events),
+        "recent_30m_roams": len(ce.get("recent_roams_30m") or []),
+        "ping_pong_30m": bool(ce.get("recent_ping_pong_roam")),
+        "ping_pong_same_ap": bool(ce.get("recent_ping_pong_same_ap")),
+        "note": ("共提取 %d 次漫游切换（近 30 分钟 %d 条记录%s）"
+                 % (len(events), len(ce.get("recent_roams_30m") or []),
+                    "，检测到乒乓漫游" if ce.get("recent_ping_pong_roam") else ""))
+                if events else "trail-info 仅有单点关联记录，未发生跨 BSSID 漫游切换",
+    }
+
+
 def _build_capability_and_cluster_audit(meta, tv=None, ctx=None):
     """对账终端硬件能力 vs AP VAP 协商能力 (`show ap association` + `show ap debug bss-config` + `bss-stats`)，
     以及 AOS8 Cluster 主备锚点 / 集群数据面心跳 / S-UAC 热备同步状态 (`aaa cluster essid` + `datapath cluster` + `user-table standby`)。"""
-    assoc = meta.get("ap_association") or {}
+    raw_assoc = meta.get("ap_association") or {}
+    vmac = ((tv or {}).get("mac") or meta.get("victim_mac") or "").strip().lower()
+    a_mac = str((raw_assoc.get("assoc_row") or {}).get("mac") or "").strip().lower()
+    # 防止旧版采集或回退场景中同 AP 其他终端的 assoc_row 串台污染目标终端能力审计！
+    if vmac and a_mac and a_mac != vmac:
+        assoc = {"available": False, "mac_mismatch": True}
+    else:
+        assoc = raw_assoc
     bss_det = meta.get("ap_bss_detail") or {}
     bss_det_end = meta.get("ap_bss_detail_end") or {}
     bcfg = bss_det.get("bss_config") or {}
@@ -1908,6 +2390,7 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
     af_dec = o.get("access_forensics") or {}
     dp = o.get("datapath_summary") or {}
     pp = o.get("ping_summary") or {}
+    prc = o.get("ping_round_correlation") or {}
     le = o.get("lag_event_correlations") or []
     bl = meta.get("blacklist") or {}
     rr = meta.get("role_rights") or {}
@@ -1959,8 +2442,18 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
 
     def _real_radar_count(rad_d):
         rows = rad_d.get("rows") or []
-        lines = [l for l in (rad_d.get("lines") or [])
-                 if not re.match(r"^(the\s+latest\s+\d+\s+radar|no\s+radar|radar\s+event\s+log|[-=\s]+$)", str(l).strip(), re.I)]
+        lines = []
+        for l in (rad_d.get("lines") or []):
+            sl = str(l).strip()
+            if not sl:
+                continue
+            if re.match(r"^(the\s+latest\s+\d+\s+radar|no\s+radar|radar\s+(?:event\s+)?logs?:?|pruned\s+intv:?|[-=\s]+$)", sl, re.I):
+                continue
+            # 过滤纯修剪间隔数字行（如 '6166-0'、'120-0'），仅认含真实事件关键词或时间戳的记录
+            if re.match(r"^\d+[-/]\d+$", sl):
+                continue
+            if re.search(r"radar|dfs|ch(?:an)?\s*\d+|detect|20\d{2}-|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b", sl, re.I):
+                lines.append(sl)
         return len(rows) + len(lines)
 
     def _real_bw_contract(rr_d):
@@ -2086,6 +2579,7 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
         d1_f.append("AP 关联失败日志命中该终端 %d 条拒绝记录。" % len(af["victim_rows"]))
 
     wro = ce.get("window_roams") or []
+    rro30 = ce.get("recent_roams_30m") or []
     if len(wro) >= 3 or (len(wro) >= 2 and ce.get("ping_pong_roam")):
         d1_s = "ISSUE"
         pp_txt = "（呈 A->B->A 乒乓漫游）" if ce.get("ping_pong_roam") else ""
@@ -2096,6 +2590,20 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
         d1_s = "WARN"
         d1_f.append("窗口内发生 %d 次漫游切换（最近 -> %s），需结合卡顿打点复核。"
                     % (len(wro), wro[-1].get("ap") or wro[-1].get("bssid")))
+    elif ce.get("recent_ping_pong_roam") and len(rro30) >= 3:
+        d1_s = "ISSUE" if d1_s == "ISSUE" else "WARN"
+        pair = ce.get("recent_ping_pong_pair") or []
+        pair_desc = " <-> ".join(
+            "%s%s" % (x.get("bssid") or x.get("ap") or "?",
+                      ("(%s ch%s)" % (x["band"], x.get("chan") or "?")) if x.get("band") else "")
+            for x in pair[:2]
+        )
+        kind_txt = "同 AP 跨频段/多 BSSID 乒乓漫游" if ce.get("recent_ping_pong_same_ap") else "相邻 AP 乒乓漫游"
+        d1_f.append("采样前 30 分钟内检出 %s（共 %d 条漫游记录，%s），ClientMatch/BTM 来回引导可能导致间歇性延迟尖峰。"
+                    % (kind_txt, len(rro30), pair_desc or "A<->B"))
+        add_rec("P1", "ACCESS", "排查同 AP 跨频段/相邻 AP 乒乓漫游 (ClientMatch / BTM)",
+                "近期在 %s 间反复重关联：核查 ARM Band Steering / ClientMatch 引导阈值与 2.4G/5G 发射功率差（建议 2.4G 比 5G 低 6 dB），必要时临时关闭 Band Steering 复测抖动是否消失。"
+                % (pair_desc or "两个 BSSID"))
 
     if ce:
         a_end = (ce.get("end") or {}).get("auth") or {}
@@ -2150,14 +2658,86 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
             if (rec.get("ps_timeouts") or 0) > 0:
                 add_rec("P1", "CLIENT_RF", "排查终端省电休眠队列溢出 (PS Queue Timeouts)",
                         "终端处于省电态未及时醒来收取 AP 缓存帧：建议在电脑网卡属性将无线电源管理设为『最高性能』，或核查 SSID DTIM Period / U-APSD 设置。")
-        else:
+        if not flags:
             mcs_txt = ("，下行主 MCS%s（高阶 %.0f%%，%d 帧）"
                        % (mcs["dominant"], mcs["high_pct"], mcs["total"])) if (
                            mcs.get("source") == "window_delta" and mcs.get("total")) else ""
             rx_snr_txt = ("/%s" % rec["rx_snr_end"]) if rec.get("rx_snr_end") is not None else ""
             aggr_txt = ("，A-MPDU 聚合率 %.0f%%" % rec["ampdu_aggr_pct"]) if rec.get("ampdu_aggr_pct") is not None else ""
-            d2_f.append("终端 SNR(ACK/数据=%s%s dB)、上下行速率(%s/%s Mbps)、重传与二层丢包均正常%s%s。" % (
-                rec.get("ack_snr_end"), rx_snr_txt, rec.get("tx_rate_end"), rec.get("rx_rate_end"), mcs_txt, aggr_txt))
+            victim_stats_missing = (
+                rec.get("airtime_us") is None
+                and (mcs.get("total") or 0) == 0
+                and (rx_mcs.get("total") or 0) == 0
+                and rec.get("rx_retry_rate_pct") is None
+            )
+            if victim_stats_missing:
+                ci_fb = o.get("client_info_fallback") or {}
+                if ci_fb.get("available"):
+                    tx_nr = ci_fb.get("tx_nrate") or {}
+                    rx_nr = ci_fb.get("rx_nrate") or {}
+                    nrate_desc = "Tx %s MCS%s/%sss/%sMHz | Rx %s MCS%s/%sss/%sMHz" % (
+                        tx_nr.get("phy_mode") or "?", tx_nr.get("mcs") if tx_nr.get("mcs") is not None else "?",
+                        tx_nr.get("nss") or "?", tx_nr.get("bw_mhz") or ci_fb.get("link_bandwidth_mhz") or "?",
+                        rx_nr.get("phy_mode") or "?", rx_nr.get("mcs") if rx_nr.get("mcs") is not None else "?",
+                        rx_nr.get("nss") or "?", rx_nr.get("bw_mhz") or ci_fb.get("link_bandwidth_mhz") or "?",
+                    )
+                    rssi_desc = "RSSI=%s dBm" % (ci_fb.get("smoothed_rssi") if ci_fb.get("smoothed_rssi") is not None else "—")
+                    if ci_fb.get("per_ant_avg_rssi"):
+                        rssi_desc += "(逐天线 %s)" % "/".join(str(x) for x in ci_fb["per_ant_avg_rssi"])
+                    if ci_fb.get("mode") == "window_delta" and ci_fb.get("sample_sufficient"):
+                        dl = ci_fb.get("deltas") or {}
+                        tx_ex = dl.get("tx_pkts_retry_exhausted") or 0
+                        rx_df = dl.get("rx_decrypt_failures") or 0
+                        tx_rp = ci_fb.get("tx_retry_pct")
+                        rx_rp = ci_fb.get("rx_retry_pct")
+                        if (tx_ex >= 3 or rx_df >= 5
+                                or (tx_rp is not None and tx_rp >= 28.0)
+                                or (rx_rp is not None and rx_rp >= 30.0)):
+                            d2_s = "ISSUE"
+                            d2_f.append("驱动层兜底实锤射频劣化（client-info 窗口增量）：下行重传 %s%% / 重传耗尽丢包 +%d、上行重传 %s%% / 解密错 +%d；%s；%s。"
+                                        % (tx_rp if tx_rp is not None else "—", tx_ex,
+                                           rx_rp if rx_rp is not None else "—", rx_df, rssi_desc, nrate_desc))
+                            add_rec("P0", "CLIENT_RF", "排查驱动层证实的终端重传/丢包故障",
+                                    "client-info 驱动窗口增量证实存在高重传或重传耗尽丢包：结合逐天线 RSSI 与邻区信道检查终端覆盖、上下行功率平衡或网卡驱动。")
+                        elif (tx_ex > 0 or rx_df > 0
+                              or (tx_rp is not None and tx_rp >= 18.0)
+                              or (rx_rp is not None and rx_rp >= 20.0)):
+                            d2_s = "WARN"
+                            d2_f.append("驱动层兜底检出轻度波动（client-info 窗口增量）：下行重传 %s%% / 耗尽丢包 +%d、上行重传 %s%%；%s；%s。"
+                                        % (tx_rp if tx_rp is not None else "—", tx_ex,
+                                           rx_rp if rx_rp is not None else "—", rssi_desc, nrate_desc))
+                        else:
+                            d2_s = "OK"
+                            d2_f.append("驱动层兜底验证正常（client-stats 0 字节，已由 client-info 窗口增量补齐）：下行重传 %s%%(耗尽丢包 0)、上行重传 %s%%；%s；%s。"
+                                        % (tx_rp if tx_rp is not None else "—", rx_rp if rx_rp is not None else "—",
+                                           rssi_desc, nrate_desc))
+                    else:
+                        d2_s = "UNKNOWN"
+                        d2_m.append("目标终端 client-stats 返回 0 字节，已触发 client-info 驱动快照，但窗口内收发包不足或仅单次快照，无法用累计值排除射频丢包")
+                        d2_f.append("驱动层快照可见：%s；%s（PS=%s）。" % (rssi_desc, nrate_desc, "省电" if ci_fb.get("ps_active") else "活跃"))
+                else:
+                    d2_s = "UNKNOWN"
+                    d2_m.append("目标终端 client-stats 返回 0 字节（缺失 MCS/空口/上行重传/重传丢包细粒度数据），无法排除终端射频问题")
+                    d2_f.append("仅粗表快照可见：末轮 SNR(ACK/数据=%s%s dB)、PHY 速率(%s/%s Mbps)、下行重传(%s%%)。" % (
+                        rec.get("ack_snr_end"), rx_snr_txt, rec.get("tx_rate_end"), rec.get("rx_rate_end"),
+                        ("%.1f" % rec["retry_rate_pct"]) if rec.get("retry_rate_pct") is not None else "—"))
+            else:
+                d2_f.append("终端末轮 SNR(ACK/数据=%s%s dB)、上下行速率(%s/%s Mbps)、重传与二层丢包均正常%s%s。" % (
+                    rec.get("ack_snr_end"), rx_snr_txt, rec.get("tx_rate_end"), rec.get("rx_rate_end"), mcs_txt, aggr_txt))
+
+            # 补充粗表关键线索（速率单轮暴跌、高省电占比、同 AP 横向偏弱 SNR）
+            if (rec.get("rx_rate_min") is not None and rec.get("rx_rate_end") is not None
+                    and rec["rx_rate_min"] <= 24 and rec["rx_rate_end"] >= 100):
+                d2_f.append("粗表线索：上行 Rx 速率曾单轮跌至 %s Mbps（末轮 %s Mbps）。" % (rec["rx_rate_min"], rec["rx_rate_end"]))
+            if rec.get("ps_awake_ratio") is not None and rec["ps_awake_ratio"] <= 0.25:
+                d2_f.append("粗表线索：终端 %.0f%% 采样轮处于 Power-save 省电态（唤醒比 %.2f），易造成瞬时唤醒延迟或 client-stats 为空。"
+                            % ((1.0 - rec["ps_awake_ratio"]) * 100.0, rec["ps_awake_ratio"]))
+            peer_snrs = sorted(p["ack_snr_end"] for p in (tv.get("same_radio_peers") or []) if p.get("ack_snr_end") is not None)
+            if peer_snrs and rec.get("ack_snr_avg") is not None:
+                med_peer = peer_snrs[len(peer_snrs) // 2]
+                if med_peer - rec["ack_snr_avg"] >= 8.0:
+                    d2_f.append("横向对比：本终端平均 SNR(%.0f dB) 明显弱于同 AP 同频段其它终端中位数(%.0f dB，低 %.0f dB)。"
+                                % (rec["ack_snr_avg"], med_peer, med_peer - rec["ack_snr_avg"]))
 
         # 终端硬件能力 vs VAP 协商能力对账 (phy vs phy_cap / 空间流降级 / 11k-v-r / Listen Interval)
         if cap_aud.get("nss_degraded"):
@@ -2170,8 +2750,11 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
             for cn in cap_aud["notes"][:2]:
                 d2_f.append(cn + "。")
 
-        # 双路 Ping 融合（引入 802.11 PowerSave DTIM 休眠消歧与跨网段固定路由基底消歧！）
-        if pp.get("available"):
+        # 双路 Ping 融合（引入 802.11 PowerSave DTIM 休眠消歧与跨网段固定路由基底消歧；禁用或 0 回包时静默跳过）
+        if pp.get("available") and not pp.get("disabled") and (
+            ((pp.get("ac") or {}).get("recv") or 0) >= 3
+            or ((pp.get("client") or {}).get("recv") or 0) >= 3
+        ):
             cs = pp.get("client") or {}
             acs = pp.get("ac") or {}
             ac_loss = acs.get("loss_pct") if acs.get("loss_pct") is not None else 0.0
@@ -2199,7 +2782,16 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
                 )
                 probe_label = "TCP" if pp.get("client_probe_mode") == "tcp" else "Ping"
 
-                if ((ps_sleeping and low_traffic and rf_pristine and wd_p95 >= 25.0) or dtim_beacon_pattern):
+                if prc.get("ps_correlated") and rf_pristine and wd_p95 >= 25.0:
+                    # 专家级时间轴交叉验证：分轮对照直接证实 Power-save 轮延迟飙升、Awake 轮恢复正常！
+                    d2_s = "ISSUE" if d2_s == "ISSUE" else "WARN"
+                    d2_f.append("时间轴交叉验证（省电阶跃嫌疑）：Power-save 轮次(%d 包) %s 均值 %.1fms，Awake 轮次(%d 包) 恢复至 %.1fms（0%% 丢包且 SNR/MCS/重传全部正常），延迟阶跃高度指向终端 802.11 省电休眠（PowerSave 唤醒比=%s，Listen Interval=%s）；请在关闭网卡省电或活跃业务下对照复测。"
+                                % (prc.get("ps_rtt_n", 0), probe_label, prc.get("ps_rtt_avg") or 0.0,
+                                   prc.get("awake_rtt_n", 0), prc.get("awake_rtt_avg") or 0.0,
+                                   rec.get("ps_awake_ratio"), cap_aud.get("listen_interval") or "—"))
+                    add_rec("P1", "CLIENT_RF", "对照验证终端 802.11 省电 (Power-save) 导致的阶跃延迟",
+                            "分轮对齐显示高延迟集中在 Power-save 轮、Awake 后恢复正常且射频满分：建议关闭终端无线网卡省电/接通电源复测 Ping，确认 P95 是否回落至 15ms 以内。")
+                elif ((ps_sleeping and low_traffic and rf_pristine and wd_p95 >= 25.0) or dtim_beacon_pattern):
                     # 专家级消歧 1：802.11 PowerSave DTIM 休眠缓冲延迟（绝不误判为射频故障！）
                     d2_f.append("%s P95 附加延迟 %.1fms（最低 %.1fms、0%% 丢包、轻载 %.2f Mbps 且 SNR/MCS 极佳）属 802.11 省电 DTIM 信标周期休眠缓冲效应（PowerSave=%s, 唤醒比=%s），非射频劣化；请在活跃业务/亮屏流下复测。"
                                 % (probe_label, wd_p95, cs.get("min_ms") or 0.0,
@@ -2262,12 +2854,17 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
             attr = tv["attribution"]
             sub_attr = tv.get("sub_attribution") or sub_attr
         if attr in ("EXTERNAL_CONGESTION", "INTERNAL_CONTENTION", "MIXED_CONGESTION"):
-            # 偶发 100ms 微突发（均值 Busy < 20%）标 WARN 而非持续拥塞 ISSUE，避免无打点佐证时压过上游硬黑洞
-            if sub_attr == "MICROBURST" and (pr.get("channel_busy_avg_pct") or 0.0) < 20.0:
-                d3_s = "ISSUE" if d3_s == "ISSUE" else "WARN"
+            # 若分轮时间对齐反证：高微突发轮次 Ping 反而很低(<=20ms)，则不把单点微突发归因为当前延迟诱因
+            if sub_attr == "MICROBURST" and prc.get("mb_anti_correlated"):
+                d3_f.append("r%s 空口整体平稳（虽出现单点 100ms 微突发峰值 %s%%，但分轮时间对齐显示高微突发轮次 Ping 均值仅 %.1fms，低于低微突发轮 %.1fms，反证微突发非本次延迟诱因）。"
+                            % (rd, pr.get("microburst_max"), prc.get("mb_high_rtt_avg") or 0.0, prc.get("mb_low_rtt_avg") or 0.0))
             else:
-                d3_s = "ISSUE"
-            d3_f.append("空口归因=%s (%s)：%s" % (attr, sub_attr, attr_note))
+                # 偶发 100ms 微突发（均值 Busy < 20%）标 WARN 而非持续拥塞 ISSUE，避免无打点佐证时压过上游硬黑洞
+                if sub_attr == "MICROBURST" and (pr.get("channel_busy_avg_pct") or 0.0) < 20.0:
+                    d3_s = "ISSUE" if d3_s == "ISSUE" else "WARN"
+                else:
+                    d3_s = "ISSUE"
+                d3_f.append("空口归因=%s (%s)：%s" % (attr, sub_attr, attr_note))
             if sub_attr == "NON_WIFI_L1":
                 add_rec("P0", "AIRTIME", "排查非 Wi-Fi L1 物理频谱干扰源",
                         "当前信道底噪抬升或伴随大量 PHY 错误帧：现场排查微波炉/无线投屏器/蓝牙基站/故障电源，或在 AirMatch 中将该干扰频点临时排除并切换至干净信道。")
@@ -2336,13 +2933,15 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
             ep = _trail_ts(t_str, ref_yr_arm, ref_ts_arm,
                            clock_offset_s=ac_clk.get("clock_offset_s") or 0.0,
                            ac_wall_offset_s=ac_clk.get("ac_wall_offset_s") if ac_clk.get("parsed") else None) if t_str else None
-            if ep is None or (ref_ts_arm - 900) <= ep <= (ref_ts_arm + 60):
+            # 严禁将无法解析时间(ep is None)的历史事件误归为“近 15 分钟内”！
+            if ep is not None and (ref_ts_arm - 900) <= ep <= (ref_ts_arm + 60):
                 recent_arm_evs.append(ev)
         if recent_arm_evs:
             reasons_txt = ", ".join(sorted({str(e.get("Reason") or "?") for e in recent_arm_evs}))
             d3_f.append("控制器本地 ARM 历史在近 15 分钟内记录到 %d 条真实信道切换（原因：%s）。" % (len(recent_arm_evs), reasons_txt))
         elif real_arm_evs:
-            d3_f.append("控制器本地 ARM 历史存在 %d 条历史信道切换（均早于 15 分钟前，非本次采样窗口内跳频）。" % len(real_arm_evs))
+            # 历史信道切换早于 15 分钟前，仅作背景备注不触发异常
+            pass
 
         # 无受害终端的 AP 级体检时，显式说明另一射频的健康状态，避免 2.4G 脏信道掩盖 5G 正常
         if not has_victim:
@@ -2399,18 +2998,27 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
     syss = gs.get("system") or {}
     if gre_d.get("available"):
         if gre_d["mode"] == "window_delta":
-            if gre_d["deltas"]:
+            vmac_l = ((tv or {}).get("mac") or meta.get("victim_mac") or "").strip().lower()
+            rel_deltas = {}
+            for dk, dv in (gre_d["deltas"] or {}).items():
+                d_int = dv if isinstance(dv, int) else 0
+                is_victim_key = bool(vmac_l and vmac_l in str(dk).lower())
+                is_frag_key = "frag" in str(dk).lower()
+                # 真实 GRE 丢包/错包任何增量均保留；仅对 AP 级偶发 IP 分片 (+1/+2) 在指定受害者时过滤噪音（需受害者相关或 >= 10）
+                if (not is_frag_key) or is_victim_key or (not vmac_l) or d_int >= 10:
+                    rel_deltas[dk] = dv
+            if rel_deltas:
                 d4_s = "WARN"
                 d4_f.append("窗口内 AP GRE 隧道丢包/分片计数新增：%s。"
-                            % ", ".join("%s=+%s" % (k, v) for k, v in list(gre_d["deltas"].items())[:5]))
-                if any("frag" in k.lower() for k in gre_d["deltas"]):
-                    add_rec("P1", "AP_TUNNEL", "消除 AP<->AC GRE 隧道 IP 分片开销",
+                            % ", ".join("%s=+%s" % (k, v) for k, v in list(rel_deltas.items())[:5]))
+                if any("frag" in k.lower() for k in rel_deltas):
+                    add_rec("P2", "AP_TUNNEL", "消除 AP<->AC GRE 隧道 IP 分片开销",
                             "Tunnel 模式 GRE 封装增加额外字节引发外层 IP 分片：建议核查 AP sap-mtu / TCP MSS Clamping 或沿途交换机 MTU。")
                 else:
                     add_rec("P1", "AP_TUNNEL", "排查 AP 至 AAC 有线承载网 GRE 丢包/心跳抖动",
                             "检查接入交换机 PoE 端口 CRC 错包、上联拥塞及 AP<->AAC 之间 QoS 队列优先级。")
             else:
-                d4_f.append("采样窗口内 AP GRE 隧道无新增丢包或分片。")
+                d4_f.append("采样窗口内目标终端相关的 AP GRE 隧道无新增丢包或分片。")
         else:
             if gre_d["historical"]:
                 d4_f.append("AP GRE 隧道历史累计存在非零计数（仅单次快照参考，未证实窗口内新增）：%s。"
@@ -2465,15 +3073,15 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
                 d4_f.append("AP 系统状态与有线口协商正常%s。" % extra)
         if syss.get("poe_restricted"):
             d4_s = "WARN" if d4_s == "OK" else d4_s
-            d4_f.append("AP PoE 供电受限（%s，%s）：802.3af/LLDP 受限供电可能导致 Wi-Fi 6 AP 射频降链、降 EIRP 或高负载复位。"
+            d4_f.append("潜伏风险：AP PoE 供电处于受限模式（%s，%s），高负载下存在射频降链/降 EIRP 风险（非已证实的当前卡顿主因，建议核查交换机 PoE+ 与 LLDP）。"
                         % (syss.get("poe_supply") or "POE-AF", syss.get("lldp_power") or "LLDP 0W"))
-            add_rec("P1", "AP_TUNNEL", "升级接入交换机 PoE 供电至 802.3at/bt 并开启 LLDP-MED",
-                    "核查接入交换机端口是否支持 PoE+(802.3at) 且已开启 LLDP，避免 AP 长期运行在 802.3af 降功率/降链模式。")
+            add_rec("P2", "AP_TUNNEL", "升级接入交换机 PoE 供电至 802.3at/bt 并开启 LLDP-MED（潜伏风险预防）",
+                    "核查接入交换机端口是否支持 PoE+(802.3at) 且已开启 LLDP，避免 AP 高负载时进入 802.3af 降功率/降链模式。")
         if syss.get("gre_mtu_frag_risk") and not is_bridge:
             d4_s = "WARN" if d4_s == "OK" else d4_s
-            d4_f.append("AP MTU Discovery 检出 1500B 探测通但 1578/1598B 探测全丢：Tunnel 模式下全尺寸 1500B 客户端包在 GRE 隧道外层将发生 IP 分片。")
-            add_rec("P1", "AP_TUNNEL", "消除 AP<->AC GRE 隧道外层 IP 分片风险",
-                    "在承载网沿途交换机开启巨型帧（MTU >= 1600）或在 AP System Profile 配置 sap-mtu 1400 / TCP MSS Clamping。")
+            d4_f.append("潜伏风险：AP MTU Discovery 检出 1500B 探测通但 1578/1598B 全丢；若未配 sap-mtu/MSS Clamping，Tunnel 模式下全尺寸包存在 GRE 外层分片风险（非已证实的当前卡顿主因）。")
+            add_rec("P2", "AP_TUNNEL", "优化 AP<->AC GRE 隧道 MTU（潜伏风险预防）",
+                    "在承载网沿途交换机开启巨型帧（MTU >= 1600）或在 AP System Profile 核查 sap-mtu 1400 / TCP MSS Clamping。")
     else:
         d4_m.append("未获取到 AP system-status")
     if not d4_f and not apc.get("available"):
@@ -2521,27 +3129,55 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
         d5_f.append("强证据加密密钥未下发：UAC datapath user 表存在 K(PTK not set) 标志，终端单播数据将被硬件丢弃！")
         add_rec("P0", "POLICY_UPSTREAM", "排查 Cluster GSM / STM PTK 密钥同步失败",
                 "控制器数据面未装载终端 PTK 密钥（K 标志），常见于跨节点漫游 GSM 同步延迟或 11r 密钥协商异常，建议让终端重连并核查集群心跳。")
-    if clu_aud.get("tunnel_issues"):
-        t0_iss = clu_aud["tunnel_issues"][0]
-        if t0_iss.get("down"):
+    # 仅保留与目标 AP / UAC / S-UAC 相关的隧道，绝不拿 4000+ AP 集群里无关 AP 的 106 天累计心跳丢包报强证据！
+    ap_ip_target = ((meta.get("ap_info") or {}).get("ip") or "").strip()
+    rel_ips = {x for x in (ap_ip_target, clu_aud.get("uac_host"), clu_aud.get("standby_uac"), clu_aud.get("aac_host")) if x}
+    rel_tunnels = [
+        t for t in (clu_aud.get("tunnel_issues") or [])
+        if (not rel_ips) or (t.get("dst") in rel_ips) or (t.get("src") in rel_ips) or t.get("down")
+    ]
+    if rel_tunnels:
+        down_t = next((t for t in rel_tunnels if t.get("down")), None)
+        if down_t:
             d5_s = "ISSUE"
             d5_f.append("强证据控制器数据面隧道中断：隧道 #%s (%s->%s) 命中 O(Down) 标志（Missed=%s）！"
-                        % (t0_iss.get("id"), t0_iss.get("src"), t0_iss.get("dst"), t0_iss.get("missed")))
+                        % (down_t.get("id"), down_t.get("src"), down_t.get("dst"), down_t.get("missed")))
             add_rec("P0", "POLICY_UPSTREAM", "修复控制器间 / AP 数据面 GRE/VXLAN 隧道中断",
                     "检查控制器之间及至 AP 网段的 IP 连通性、UDP 4500/GRE 协议放行与沿途交换机巨型帧 MTU。")
         else:
-            d5_s = "WARN" if d5_s == "OK" else d5_s
-            d5_f.append("控制器 datapath tunnel heartbeat 检出历史心跳丢失（隧道 %s->%s Missed=%s）。"
-                        % (t0_iss.get("src"), t0_iss.get("dst"), t0_iss.get("missed")))
+            # 累计心跳丢失必须结合分母算丢失率：106 天累计 0.02% 属大网常态基线，仅 >= 1.0% 才报 WARN
+            high_loss_t = [
+                t for t in rel_tunnels
+                if (t.get("missed") or 0) > 0 and (
+                    (t.get("heartbeats") or 0) == 0
+                    or ((t.get("missed") or 0) / float(max(1, t.get("heartbeats") or 1)) >= 0.01)
+                )
+            ]
+            if high_loss_t:
+                t0_iss = high_loss_t[0]
+                d5_s = "WARN" if d5_s == "OK" else d5_s
+                d5_f.append("控制器 datapath tunnel heartbeat 检出较高历史心跳丢失率（隧道 %s->%s Missed=%s/%s）。"
+                            % (t0_iss.get("src"), t0_iss.get("dst"), t0_iss.get("missed"), t0_iss.get("heartbeats") or "?"))
     if clu_aud.get("heartbeat_issues"):
-        hb0 = clu_aud["heartbeat_issues"][0]
-        if (hb0.get("current_misses") or 0) > 0:
+        # 注意：show datapath cluster heartbeat counters 的 MIS 是自开机累计值，必须除以 req_sent 判丢失率，绝不把 0.02% 百日基线判成“正在丢包”！
+        high_hb = []
+        dead_hb = []
+        for hb in clu_aud["heartbeat_issues"]:
+            if (hb.get("peer_dead_count") or 0) > 0:
+                dead_hb.append(hb)
+            req_c = hb.get("req_sent") or 0
+            mis_c = hb.get("current_misses") or 0
+            if mis_c > 0 and (req_c == 0 or (mis_c / float(req_c) >= 0.01)):
+                high_hb.append(hb)
+        if high_hb:
+            hb0 = high_hb[0]
             d5_s = "ISSUE"
-            d5_f.append("强证据 Cluster 控制器间数据面心跳正在丢包：对端 %s 当前 MIS=%s (历史断连 HMPD=%s)！"
-                        % (hb0.get("peer_ip"), hb0.get("current_misses"), hb0.get("peer_dead_count")))
+            d5_f.append("强证据 Cluster 控制器间数据面心跳丢包率异常：对端 %s 累计 MIS=%s/%s (HMPD=%s)！"
+                        % (hb0.get("peer_ip"), hb0.get("current_misses"), hb0.get("req_sent") or "?", hb0.get("peer_dead_count")))
             add_rec("P0", "POLICY_UPSTREAM", "排查 Cluster 节点间 Datapath 心跳丢包与 FP CPU 水位",
                     "执行 show datapath cluster details 与 show cpu，排查集群节点间承载网拥塞或 QoS 限速。")
-        elif (hb0.get("peer_dead_count") or 0) > 0:
+        elif dead_hb:
+            hb0 = dead_hb[0]
             d5_s = "WARN" if d5_s == "OK" else d5_s
             d5_f.append("Cluster 数据面历史曾发生节点心跳超时断连（对端 %s HMPD=%s 次）。"
                         % (hb0.get("peer_ip"), hb0.get("peer_dead_count")))
@@ -2597,16 +3233,29 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
         pers_y = dp.get("persisted_nosyn", 0)
 
         if unans_c > 0:
-            if pers_u > 0 or dns_u > 0 or unans_c >= 2:
+            unans_smps = dp.get("unanswered_samples") or []
+            def _is_priv_ip(ip_s):
+                s = str(ip_s or "").strip()
+                return (s.startswith("10.") or s.startswith("192.168.")
+                        or bool(re.match(r"^172\.(?:1[6-9]|2\d|3[01])\.", s)))
+            all_priv = bool(unans_smps) and all(_is_priv_ip(x.get("dst")) for x in unans_smps)
+            wifi_clean_tail = "，无线空口已排除" if (d2_s != "ISSUE" and d3_s != "ISSUE") else "（注意：无线侧亦存在独立异常，需分别复核）"
+            if pers_u > 0:
                 d6_s = "ISSUE"
                 dns_note = ("（含 %d 条 DNS 53 端口查询零回包！）" % dns_u) if dns_u else ""
-                d6_f.append("强证据上游无回包黑洞：双向五元组配对检出 %d 条终端已连续发包(Fwd>=2)但反向 0 回包会话%s，明确排除无线空口！"
-                            % (unans_c, dns_note))
-                add_rec("P0", "UPSTREAM", "向有线出口 / DNS / 上游防火墙侧排查单通黑洞",
-                        "终端报文已完整穿越无线空口到达控制器 UAC 并转发上游，但对端 0 回包：请核查用户网关路由回程、NAT 地址池耗尽、DNS 服务器或出口防火墙策略。")
+                d6_f.append("强证据上游无回包黑洞：双向五元组配对检出 %d 条终端已连续发包(Fwd>=2)且首末双快照持续 0 回包会话%s%s！"
+                            % (pers_u, dns_note, wifi_clean_tail))
+                if all_priv:
+                    add_rec("P0", "UPSTREAM", "排查内网目标服务器 / 内网 DNS 零回包故障",
+                            "终端报文已到达控制器 UAC 并转发至内网目的地址但持续 0 回包：请核查内网 DNS/目标服务器日志、网关回程路由及内网防火墙策略。")
+                else:
+                    add_rec("P0", "UPSTREAM", "向有线出口 / DNS / 上游防火墙侧排查单通黑洞",
+                            "终端报文已完整穿越无线空口到达控制器 UAC 并转发上游，但对端持续 0 回包：请核查用户网关路由回程、NAT 地址池耗尽、DNS 服务器或出口防火墙策略。")
             else:
                 d6_s = "WARN"
-                d6_f.append("疑似上游无回包：检出 1 条单向发包无回包流，需复核目标服务可达性。")
+                dns_tag = "（含 DNS 53，未跨首末快照持续存在）" if dns_u else "（未跨首末快照持续存在，常见于移动端后台境外连接重传或瞬态建连）"
+                d6_f.append("单快照瞬态未回包：在 %d 条会话中检出 %d 条单向发包未回包流%s，暂不作为上游黑洞定论。"
+                            % (dp.get("total_sessions") or unans_c, unans_c, dns_tag))
         elif nosyn_c > 0:
             if pers_y > 0 or nosyn_c >= 3:
                 d6_s = "ISSUE"
@@ -2626,14 +3275,17 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
         d6_s = "UNKNOWN"
         d6_m.append("未获取到终端 datapath session（无有效 IPv4 或命令受限）。")
 
-    if pp.get("available") and pp.get("ac"):
+    if pp.get("available") and not pp.get("disabled") and pp.get("ac"):
         acs = pp["ac"]
-        if (acs.get("loss_pct") or 0) >= 2.0 or (acs.get("p95_ms") or 0) >= 50.0:
-            d6_s = "ISSUE" if (acs.get("loss_pct") or 0) >= 5.0 else ("ISSUE" if d6_s == "ISSUE" else "WARN")
-            d6_f.append("有线管理路径至 AC(%s) 存在延迟/丢包：P95=%sms、丢包=%s%%，提示有线承载网波动。"
-                        % (pp.get("ac_host"), acs.get("p95_ms"), acs.get("loss_pct")))
-            add_rec("P0", "UPSTREAM", "排查有线核心/汇聚交换机至 AC 链路丢包与抖动",
-                    "有线基线 Ping AC 本身已出现丢包或高延迟，需优先排查有线承载网。")
+        # 仅当 AC 侧确实收到 >=3 个回包时才评估有线基线（100% 超时 = 禁 ICMP，绝不当作有线承载网丢包或输出 P95=Nonems！）
+        if (acs.get("recv") or 0) >= 3:
+            if (acs.get("loss_pct") or 0) >= 2.0 or (acs.get("p95_ms") or 0) >= 50.0:
+                d6_s = "ISSUE" if (acs.get("loss_pct") or 0) >= 5.0 else ("ISSUE" if d6_s == "ISSUE" else "WARN")
+                p95_txt = ("%.1fms" % acs["p95_ms"]) if acs.get("p95_ms") is not None else "n/a"
+                d6_f.append("有线管理路径至 AC(%s) 存在延迟/丢包：P95=%s、丢包=%s%%，提示有线承载网波动。"
+                            % (pp.get("ac_host"), p95_txt, acs.get("loss_pct")))
+                add_rec("P0", "UPSTREAM", "排查有线核心/汇聚交换机至 AC 链路丢包与抖动",
+                        "有线基线 Ping AC 本身已出现丢包或高延迟，需优先排查有线承载网。")
 
     # =========================================================================
     # 7. 卡顿打点时间轴闭环反馈 (Lag Spike Closed-Loop Feedback)
@@ -2724,7 +3376,17 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
         headline = ("%s空口与频谱层异常（%s）" % (band_tag, desc)) if desc else d3_f[0]
         conf = "HIGH" if not d3_m else "MEDIUM"
         if d2_s == "ISSUE":
-            causal_chain = "信道空口拥塞/物理干扰(%s) → 挤占 CSMA/CA 发送窗口并引发碰撞 → 继发终端重传与无线 RTT 尖峰" % desc
+            v_rec = (tv or {}).get("record") or {}
+            has_rf_retry = (
+                (v_rec.get("retry_rate_pct") or 0.0) >= 10.0
+                or (v_rec.get("rx_retry_rate_pct") or 0.0) >= 10.0
+                or (v_rec.get("tx_dropped_after_retry") or 0) > 0
+            )
+            desc_txt = desc or "打点命中瞬态微突发/信道繁忙"
+            if has_rf_retry:
+                causal_chain = "信道空口拥塞/物理干扰(%s) → 挤占 CSMA/CA 发送窗口并引发碰撞 → 继发终端重传与无线 RTT 尖峰" % desc_txt
+            else:
+                causal_chain = "信道空口占用/瞬态竞争(%s) → 挤占 CSMA/CA 发送窗口 → 继发无线排队延迟与 RTT 尖峰（终端重传率正常）" % desc_txt
     elif d2_s == "ISSUE":
         primary, headline, conf = "CLIENT_RF", d2_f[0], "HIGH"
     elif d6_s == "ISSUE":
@@ -2732,7 +3394,12 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
     elif any(x["status"] == "WARN" for x in dims.values()):
         wk, wv = next((k, v) for k, v in dims.items() if v["status"] == "WARN")
         primary = dim_to_layer.get(wk, "CLIENT_RF")
-        headline = "%s疑似异常：%s" % (wv["name"], wv["findings"][0])
+        _warn_f = next(
+            (f for f in (wv.get("findings") or [])
+             if not re.search(r"无新增丢包或分片|协商正常|统计无丢包|关联正常|锚点映射正常", f)),
+            (wv.get("findings") or ["见下方各维度详情"])[-1],
+        )
+        headline = "%s疑似异常：%s" % (wv["name"], _warn_f)
         conf = "MEDIUM"
     elif unknown_cnt >= 4 or (d1_s == "UNKNOWN" and d3_s == "UNKNOWN"):
         primary, headline, conf = "INSUFFICIENT_DATA", "核心维度证据缺失（%d/6 维缺失），无法给出排除结论" % unknown_cnt, "LOW"
@@ -2950,7 +3617,7 @@ def analyze_offline(offline_data, locate_data=None):
 
 
 def render(o, verbose=True):
-    L = ["=" * 80, "Aruba AOS8 全栈 6 维专家级无线因果归因报告 (v4.0.1)", "=" * 80]
+    L = ["=" * 80, "Aruba AOS8 全栈 6 维专家级无线因果归因报告 (v4.1.0)", "=" * 80]
     m = o.get("meta") or {}
     L.append("AAC : %s:%s  |  UAC: %s  |  AP: %s  |  采样: %d 轮 (%.1fs)" % (
         m.get("host"), m.get("port"), m.get("user_host") or m.get("host"),

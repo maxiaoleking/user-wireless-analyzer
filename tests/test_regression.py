@@ -307,6 +307,131 @@ class DiagnosisAndPhysicsTests(unittest.TestCase):
         self.assertEqual(diag["layers"]["airtime_rf"]["status"], "WARN")
         self.assertIn("MICROBURST", " ".join(diag["layers"]["airtime_rf"]["findings"]))
 
+    def test_review_improvements_cci_guard_udp_nosyn_and_recent_band_pingpong(self):
+        """评审吸收回归：18.1% Busy + 5% 他BSS不判CCI；UDP Y不误判No-SYN；30分钟内同AP跨频段乒乓漫游被检出且BSSID解码。"""
+        # 1) UDP Y 不应算入 nosyn_count
+        udp_y = [
+            {"Source IP": "192.0.2.50", "Destination IP": "192.0.2.38", "Prot": "17", "SPort": "50000", "DPort": "3722", "Pkts": "0", "Flags": "FY"},
+            {"Source IP": "192.0.2.50", "Destination IP": "192.0.2.38", "Prot": "6", "SPort": "50001", "DPort": "443", "Pkts": "2", "Flags": "FY"},
+        ]
+        cls = collect.classify_datapath_rows(udp_y, "192.0.2.50")
+        self.assertEqual(cls["nosyn_count"], 1)
+        self.assertEqual(cls["nosyn_samples"][0]["prot"], "6")
+
+        # 2) 18.1% Busy + CCA other_bss=5% 不得误判 COCHANNEL_CCI；30 分钟内同 AP :40<->:50 乒乓应触发 ACCESS WARN
+        run = _make_base_run(band="5GHz", chan="149E", cb=18, noise_floor=-92)
+        run["snaps"][0]["radios"]["0"]["kv"].update({
+            "CCA percentage of our bss": "8", "CCA percentage of other bss": "5", "CCA percentage of interference": "12",
+        })
+        run["snaps"][1]["radios"]["0"]["kv"].update({
+            "CCA percentage of our bss": "8", "CCA percentage of other bss": "5", "CCA percentage of interference": "12",
+        })
+        run["meta"]["monitor_ap_list"] = {"iso": "2026-12-07 10:00:00", "rows": [
+            {"bssid": "cc:d0:83:e7:0e:01", "essid": "leo_home", "band": "5GHz", "chan": 149,
+             "chan_raw": "149E", "curr_rssi": 38, "rssi_age_s": 0, "self": False},
+        ]}
+        run["meta"]["bss_table"] = {
+            "f4:e1:fc:6a:95:40": {"band": "2.4GHz", "chan": "11", "essid": "lab"},
+            "f4:e1:fc:6a:95:50": {"band": "5GHz", "chan": "149E", "essid": "lab"},
+        }
+        # 构造采样前 10 分钟内的 4 次同 AP 跨频段乒乓漫游
+        base_dt = time.localtime(1765000000.0 - 600)
+        ts_a = time.strftime("%b %d %H:%M:%S", base_dt)
+        ts_b = time.strftime("%b %d %H:%M:%S", time.localtime(1765000000.0 - 580))
+        ts_c = time.strftime("%b %d %H:%M:%S", time.localtime(1765000000.0 - 300))
+        ts_d = time.strftime("%b %d %H:%M:%S", time.localtime(1765000000.0 - 260))
+        run["meta"]["client_evidence_end"]["commands"]["trail_info"]["tables"]["Mobility Trail"] = [
+            {"AP-name": "ap-test-01", "BSSID": "f4:e1:fc:6a:95:50", "ESSID": "lab", "Timestamp": ts_d},
+            {"AP-name": "ap-test-01", "BSSID": "f4:e1:fc:6a:95:40", "ESSID": "lab", "Timestamp": ts_c},
+            {"AP-name": "ap-test-01", "BSSID": "f4:e1:fc:6a:95:50", "ESSID": "lab", "Timestamp": ts_b},
+            {"AP-name": "ap-test-01", "BSSID": "f4:e1:fc:6a:95:40", "ESSID": "lab", "Timestamp": ts_a},
+        ]
+        o = _analyze_obj(run)
+        self.assertEqual(o["diagnosis"]["layers"]["airtime_rf"]["status"], "OK")
+        self.assertEqual(o["diagnosis"]["layers"]["access_auth"]["status"], "WARN")
+        self.assertIn("乒乓漫游", " ".join(o["diagnosis"]["layers"]["access_auth"]["findings"]))
+        self.assertIn("2.4GHz", " ".join(o["diagnosis"]["layers"]["access_auth"]["findings"]))
+        # 端到端校验 write_html 渲染漫游 BSSID 频段解码（防 NameError）
+        with tempfile.TemporaryDirectory() as td:
+            hp = os.path.join(td, "roam.html")
+            report.write_html(o, hp)
+            with open(hp, encoding="utf-8") as rf:
+                htxt = rf.read()
+            self.assertIn("f4:e1:fc:6a:95:40 (2.4GHz ch11)", htxt)
+            self.assertIn("f4:e1:fc:6a:95:50 (5GHz ch149E)", htxt)
+
+    def test_time_aligned_ping_ps_correlation_microburst_refutation_and_single_dns_warn(self):
+        """二次复核回归：分轮时间对齐证实 Power-save 阶跃延迟、反证高微突发轮低 Ping、单快照 1 条 DNS 降为 WARN！"""
+        t0 = 1765000000.0
+        # 6 轮快照：R0-R2 Power-save(低微突发 5-10%)，R3-R5 Awake(高微突发 45-66%)
+        snaps = []
+        ps_seq = ["Power-save", "Power-save", "Power-save", "Awake", "Awake", "Awake"]
+        mb_seq = ["5 8 10", "5 6 9", "4 5 8", "10 44 45", "12 46 66", "8 40 42"]
+        for i in range(6):
+            ts = t0 + i * 6.0
+            snaps.append({
+                "round": i, "ts": ts,
+                "radios": {"0": {"kv": {
+                    "Channel Busy 1s": "5", "Channel Busy 64s": "6", "Current Noise Floor": "92",
+                    "Ch Busy perct @ beacon intvl": mb_seq[i],
+                    "CCA percentage of our bss": "6", "CCA percentage of other bss": "4",
+                    "CCA percentage of interference": "14" if i == 4 else "2",
+                    "Tx Time Data": str(10000 + i * 5000), "Rx Time Data": "10000",
+                    "Tx Data Bytes": str(100000 + i * 100000), "Rx Data Bytes": str(50000 + i * 500000),
+                    "Channel Changes": "0", "Total Radio Resets": "0",
+                }}},
+                "client_table": {"rows": [{"mac": "aa:bb:cc:dd:ee:ff", "essid": "lab", "radio": 0,
+                                           "bss_chan": "149E", "bss_band": "5GHz", "forwarding_mode": "Tunnel",
+                                           "tx_pkts": 100 + i * 20, "rx_pkts": 100 + i * 50,
+                                           "tx_retries": 1, "tx_rate": 1200, "rx_rate": 1200,
+                                           "ack_snr": 60, "rx_snr": 63, "health_c": 99, "ps_state": ps_seq[i]}]},
+                "stations": {"aa:bb:cc:dd:ee:ff": {"kv": {
+                    "Tx Data Bytes": str(100000 + i * 100000), "Rx Data Bytes": str(50000 + i * 500000),
+                    "Tx Time Data": str(10000 + i * 5000), "Rx Time Data": "10000",
+                    "Rx Data Frames": str(100 + i * 50), "Rx Data Frames Retried": "0",
+                    "Tx Dropped After Retry": "0",
+                    "Tx Data Frames MCS 11": str(100 + i * 20),
+                    "Rx Data Frames MCS 11": str(100 + i * 50),
+                }}},
+            })
+        # Ping 样本：PS 轮(0..12s) 延迟 65-110ms；Awake+高微突发轮(18..30s) 延迟 7-10ms！
+        ping_samples = [
+            {"ts": t0 + 0.5, "ac_ms": 5.0, "client_ms": 74.0},
+            {"ts": t0 + 2.5, "ac_ms": 5.0, "client_ms": 110.0},
+            {"ts": t0 + 6.5, "ac_ms": 5.0, "client_ms": 88.0},
+            {"ts": t0 + 12.5, "ac_ms": 5.0, "client_ms": 68.0},
+            {"ts": t0 + 18.5, "ac_ms": 5.0, "client_ms": 8.0},
+            {"ts": t0 + 24.5, "ac_ms": 5.0, "client_ms": 7.5},
+            {"ts": t0 + 30.0, "ac_ms": 5.0, "client_ms": 9.0},
+        ]
+        # 单快照 1 条 DNS 未回包（start 无，仅 end 有 -> persisted=0）
+        dp_start = {"available": True, "host": "192.0.2.11", "ip": "192.0.2.50",
+                    "total_sessions": 67, "deny_count": 0, "deny_samples": [], "nosyn_count": 0, "nosyn_samples": [],
+                    "unanswered_count": 0, "dns_unanswered_count": 0, "unanswered_samples": []}
+        dp_end = {"available": True, "host": "192.0.2.11", "ip": "192.0.2.50",
+                  "total_sessions": 96, "deny_count": 0, "deny_samples": [], "nosyn_count": 0, "nosyn_samples": [],
+                  "unanswered_count": 1, "dns_unanswered_count": 1,
+                  "unanswered_samples": [{"src": "192.0.2.50", "dst": "172.16.2.26", "prot": "17", "dport": "53", "pkts": 4, "flags": "FCI"}]}
+        run = _make_base_run(dp_start=dp_start, dp_end=dp_end, ping_probe={
+            "available": True, "ac_host": "192.0.2.10", "victim_ip": "192.0.2.50", "icmp_blocked": False,
+            "ac": {"sent": 7, "recv": 7, "loss_pct": 0.0, "min_ms": 4.8, "avg_ms": 5.0, "p95_ms": 5.5, "jitter_ms": 0.3},
+            "client": {"sent": 7, "recv": 7, "loss_pct": 0.0, "min_ms": 7.5, "avg_ms": 52.0, "p95_ms": 103.0, "jitter_ms": 38.0, "max_consec_loss": 0},
+            "wifi_delta_min_ms": 2.7, "wifi_delta_avg_ms": 47.0, "wifi_delta_p95_ms": 97.5,
+            "samples": ping_samples,
+        })
+        run["snaps"] = snaps
+        o = _analyze_obj(run)
+        prc = o["ping_round_correlation"]
+        self.assertTrue(prc["ps_correlated"])
+        self.assertTrue(prc["mb_anti_correlated"])
+        # CLIENT_RF 降为 WARN（省电阶跃嫌疑），AIRTIME 反证为 OK，UPSTREAM 单快照 DNS 降为 WARN -> 彻底消除互斥双 P0！
+        self.assertEqual(o["diagnosis"]["layers"]["client_rf"]["status"], "WARN")
+        self.assertEqual(o["diagnosis"]["layers"]["airtime_rf"]["status"], "OK")
+        self.assertEqual(o["diagnosis"]["layers"]["upstream_net"]["status"], "WARN")
+        self.assertEqual(o["diagnosis"]["confidence"], "MEDIUM")
+        self.assertIn("时间轴交叉验证", " ".join(o["diagnosis"]["layers"]["client_rf"]["findings"]))
+        self.assertIn("反证微突发", " ".join(o["diagnosis"]["layers"]["airtime_rf"]["findings"]))
+
     def test_l2_only_downgraded_to_warn_and_bridge_mode_clean(self):
         o = _analyze_obj(_make_base_run(l2_only=True))
         self.assertEqual(o["diagnosis"]["layers"]["access_auth"]["status"], "WARN")
@@ -471,10 +596,14 @@ class DiagnosisAndPhysicsTests(unittest.TestCase):
                  "system": {"available": True, "low_eth_speed": False}}
         gre_e_same = {"gre": {"available": True, "nonzero_drops": {"In IP Frags_ap": "5"}},
                       "system": {"available": True, "low_eth_speed": False}}
-        gre_e_inc = {"gre": {"available": True, "nonzero_drops": {"In IP Frags_ap": "9"}},
+        gre_e_tiny = {"gre": {"available": True, "nonzero_drops": {"In IP Frags_ap": "6"}},
+                      "system": {"available": True, "low_eth_speed": False}}
+        gre_e_inc = {"gre": {"available": True, "nonzero_drops": {"In IP Frags_ap": "17"}},
                      "system": {"available": True, "low_eth_speed": False}}
         o_same = _analyze_obj(_make_base_run(gre_start=gre_s, gre_end=gre_e_same))
         self.assertEqual(o_same["diagnosis"]["layers"]["ap_tunnel"]["status"], "OK")
+        o_tiny = _analyze_obj(_make_base_run(gre_start=gre_s, gre_end=gre_e_tiny))
+        self.assertEqual(o_tiny["diagnosis"]["layers"]["ap_tunnel"]["status"], "OK")
         o_inc = _analyze_obj(_make_base_run(gre_start=gre_s, gre_end=gre_e_inc))
         self.assertEqual(o_inc["diagnosis"]["layers"]["ap_tunnel"]["status"], "WARN")
         self.assertEqual(o_inc["diagnosis"]["primary_layer"], "AP_TUNNEL")
@@ -1177,6 +1306,469 @@ class DiagnosisAndPhysicsTests(unittest.TestCase):
         self.assertEqual(diag["layers"]["client_rf"]["status"], "WARN")
         self.assertEqual(diag["layers"]["airtime_rf"]["status"], "WARN")
         self.assertIn("MICROBURST", " ".join(diag["layers"]["airtime_rf"]["findings"]))
+
+    def test_review_improvements_cci_guard_udp_nosyn_and_recent_band_pingpong(self):
+        """评审吸收回归：18.1% Busy + 5% 他BSS不判CCI；UDP Y不误判No-SYN；30分钟内同AP跨频段乒乓漫游被检出且BSSID解码。"""
+        # 1) UDP Y 不应算入 nosyn_count
+        udp_y = [
+            {"Source IP": "192.0.2.50", "Destination IP": "192.0.2.38", "Prot": "17", "SPort": "50000", "DPort": "3722", "Pkts": "0", "Flags": "FY"},
+            {"Source IP": "192.0.2.50", "Destination IP": "192.0.2.38", "Prot": "6", "SPort": "50001", "DPort": "443", "Pkts": "2", "Flags": "FY"},
+        ]
+        cls = collect.classify_datapath_rows(udp_y, "192.0.2.50")
+        self.assertEqual(cls["nosyn_count"], 1)
+        self.assertEqual(cls["nosyn_samples"][0]["prot"], "6")
+
+        # 2) 18.1% Busy + CCA other_bss=5% 不得误判 COCHANNEL_CCI；30 分钟内同 AP :40<->:50 乒乓应触发 ACCESS WARN
+        run = _make_base_run(band="5GHz", chan="149E", cb=18, noise_floor=-92)
+        run["snaps"][0]["radios"]["0"]["kv"].update({
+            "CCA percentage of our bss": "8", "CCA percentage of other bss": "5", "CCA percentage of interference": "12",
+        })
+        run["snaps"][1]["radios"]["0"]["kv"].update({
+            "CCA percentage of our bss": "8", "CCA percentage of other bss": "5", "CCA percentage of interference": "12",
+        })
+        run["meta"]["monitor_ap_list"] = {"iso": "2026-12-07 10:00:00", "rows": [
+            {"bssid": "cc:d0:83:e7:0e:01", "essid": "leo_home", "band": "5GHz", "chan": 149,
+             "chan_raw": "149E", "curr_rssi": 38, "rssi_age_s": 0, "self": False},
+        ]}
+        run["meta"]["bss_table"] = {
+            "f4:e1:fc:6a:95:40": {"band": "2.4GHz", "chan": "11", "essid": "lab"},
+            "f4:e1:fc:6a:95:50": {"band": "5GHz", "chan": "149E", "essid": "lab"},
+        }
+        # 构造采样前 10 分钟内的 4 次同 AP 跨频段乒乓漫游
+        base_dt = time.localtime(1765000000.0 - 600)
+        ts_a = time.strftime("%b %d %H:%M:%S", base_dt)
+        ts_b = time.strftime("%b %d %H:%M:%S", time.localtime(1765000000.0 - 580))
+        ts_c = time.strftime("%b %d %H:%M:%S", time.localtime(1765000000.0 - 300))
+        ts_d = time.strftime("%b %d %H:%M:%S", time.localtime(1765000000.0 - 260))
+        run["meta"]["client_evidence_end"]["commands"]["trail_info"]["tables"]["Mobility Trail"] = [
+            {"AP-name": "ap-test-01", "BSSID": "f4:e1:fc:6a:95:50", "ESSID": "lab", "Timestamp": ts_d},
+            {"AP-name": "ap-test-01", "BSSID": "f4:e1:fc:6a:95:40", "ESSID": "lab", "Timestamp": ts_c},
+            {"AP-name": "ap-test-01", "BSSID": "f4:e1:fc:6a:95:50", "ESSID": "lab", "Timestamp": ts_b},
+            {"AP-name": "ap-test-01", "BSSID": "f4:e1:fc:6a:95:40", "ESSID": "lab", "Timestamp": ts_a},
+        ]
+        o = _analyze_obj(run)
+        self.assertEqual(o["diagnosis"]["layers"]["airtime_rf"]["status"], "OK")
+        self.assertEqual(o["diagnosis"]["layers"]["access_auth"]["status"], "WARN")
+        self.assertIn("乒乓漫游", " ".join(o["diagnosis"]["layers"]["access_auth"]["findings"]))
+        self.assertIn("2.4GHz", " ".join(o["diagnosis"]["layers"]["access_auth"]["findings"]))
+        # 端到端校验 write_html 渲染漫游 BSSID 频段解码（防 NameError）
+        with tempfile.TemporaryDirectory() as td:
+            hp = os.path.join(td, "roam.html")
+            report.write_html(o, hp)
+            with open(hp, encoding="utf-8") as rf:
+                htxt = rf.read()
+            self.assertIn("f4:e1:fc:6a:95:40 (2.4GHz ch11)", htxt)
+            self.assertIn("f4:e1:fc:6a:95:50 (5GHz ch149E)", htxt)
+
+    def test_time_aligned_ping_ps_correlation_microburst_refutation_and_single_dns_warn(self):
+        """二次复核回归：分轮时间对齐证实 Power-save 阶跃延迟、反证高微突发轮低 Ping、单快照 1 条 DNS 降为 WARN！"""
+        t0 = 1765000000.0
+        # 6 轮快照：R0-R2 Power-save(低微突发 5-10%)，R3-R5 Awake(高微突发 45-66%)
+        snaps = []
+        ps_seq = ["Power-save", "Power-save", "Power-save", "Awake", "Awake", "Awake"]
+        mb_seq = ["5 8 10", "5 6 9", "4 5 8", "10 44 45", "12 46 66", "8 40 42"]
+        for i in range(6):
+            ts = t0 + i * 6.0
+            snaps.append({
+                "round": i, "ts": ts,
+                "radios": {"0": {"kv": {
+                    "Channel Busy 1s": "5", "Channel Busy 64s": "6", "Current Noise Floor": "92",
+                    "Ch Busy perct @ beacon intvl": mb_seq[i],
+                    "CCA percentage of our bss": "6", "CCA percentage of other bss": "4",
+                    "CCA percentage of interference": "14" if i == 4 else "2",
+                    "Tx Time Data": str(10000 + i * 5000), "Rx Time Data": "10000",
+                    "Tx Data Bytes": str(100000 + i * 100000), "Rx Data Bytes": str(50000 + i * 500000),
+                    "Channel Changes": "0", "Total Radio Resets": "0",
+                }}},
+                "client_table": {"rows": [{"mac": "aa:bb:cc:dd:ee:ff", "essid": "lab", "radio": 0,
+                                           "bss_chan": "149E", "bss_band": "5GHz", "forwarding_mode": "Tunnel",
+                                           "tx_pkts": 100 + i * 20, "rx_pkts": 100 + i * 50,
+                                           "tx_retries": 1, "tx_rate": 1200, "rx_rate": 1200,
+                                           "ack_snr": 60, "rx_snr": 63, "health_c": 99, "ps_state": ps_seq[i]}]},
+                "stations": {"aa:bb:cc:dd:ee:ff": {"kv": {
+                    "Tx Data Bytes": str(100000 + i * 100000), "Rx Data Bytes": str(50000 + i * 500000),
+                    "Tx Time Data": str(10000 + i * 5000), "Rx Time Data": "10000",
+                    "Rx Data Frames": str(100 + i * 50), "Rx Data Frames Retried": "0",
+                    "Tx Dropped After Retry": "0",
+                    "Tx Data Frames MCS 11": str(100 + i * 20),
+                    "Rx Data Frames MCS 11": str(100 + i * 50),
+                }}},
+            })
+        # Ping 样本：PS 轮(0..12s) 延迟 65-110ms；Awake+高微突发轮(18..30s) 延迟 7-10ms！
+        ping_samples = [
+            {"ts": t0 + 0.5, "ac_ms": 5.0, "client_ms": 74.0},
+            {"ts": t0 + 2.5, "ac_ms": 5.0, "client_ms": 110.0},
+            {"ts": t0 + 6.5, "ac_ms": 5.0, "client_ms": 88.0},
+            {"ts": t0 + 12.5, "ac_ms": 5.0, "client_ms": 68.0},
+            {"ts": t0 + 18.5, "ac_ms": 5.0, "client_ms": 8.0},
+            {"ts": t0 + 24.5, "ac_ms": 5.0, "client_ms": 7.5},
+            {"ts": t0 + 30.0, "ac_ms": 5.0, "client_ms": 9.0},
+        ]
+        # 单快照 1 条 DNS 未回包（start 无，仅 end 有 -> persisted=0）
+        dp_start = {"available": True, "host": "192.0.2.11", "ip": "192.0.2.50",
+                    "total_sessions": 67, "deny_count": 0, "deny_samples": [], "nosyn_count": 0, "nosyn_samples": [],
+                    "unanswered_count": 0, "dns_unanswered_count": 0, "unanswered_samples": []}
+        dp_end = {"available": True, "host": "192.0.2.11", "ip": "192.0.2.50",
+                  "total_sessions": 96, "deny_count": 0, "deny_samples": [], "nosyn_count": 0, "nosyn_samples": [],
+                  "unanswered_count": 1, "dns_unanswered_count": 1,
+                  "unanswered_samples": [{"src": "192.0.2.50", "dst": "172.16.2.26", "prot": "17", "dport": "53", "pkts": 4, "flags": "FCI"}]}
+        run = _make_base_run(dp_start=dp_start, dp_end=dp_end, ping_probe={
+            "available": True, "ac_host": "192.0.2.10", "victim_ip": "192.0.2.50", "icmp_blocked": False,
+            "ac": {"sent": 7, "recv": 7, "loss_pct": 0.0, "min_ms": 4.8, "avg_ms": 5.0, "p95_ms": 5.5, "jitter_ms": 0.3},
+            "client": {"sent": 7, "recv": 7, "loss_pct": 0.0, "min_ms": 7.5, "avg_ms": 52.0, "p95_ms": 103.0, "jitter_ms": 38.0, "max_consec_loss": 0},
+            "wifi_delta_min_ms": 2.7, "wifi_delta_avg_ms": 47.0, "wifi_delta_p95_ms": 97.5,
+            "samples": ping_samples,
+        })
+        run["snaps"] = snaps
+        o = _analyze_obj(run)
+        prc = o["ping_round_correlation"]
+        self.assertTrue(prc["ps_correlated"])
+        self.assertTrue(prc["mb_anti_correlated"])
+        # CLIENT_RF 降为 WARN（省电阶跃嫌疑），AIRTIME 反证为 OK，UPSTREAM 单快照 DNS 降为 WARN -> 彻底消除互斥双 P0！
+        self.assertEqual(o["diagnosis"]["layers"]["client_rf"]["status"], "WARN")
+        self.assertEqual(o["diagnosis"]["layers"]["airtime_rf"]["status"], "OK")
+        self.assertEqual(o["diagnosis"]["layers"]["upstream_net"]["status"], "WARN")
+        self.assertEqual(o["diagnosis"]["confidence"], "MEDIUM")
+        self.assertIn("时间轴交叉验证", " ".join(o["diagnosis"]["layers"]["client_rf"]["findings"]))
+        self.assertIn("反证微突发", " ".join(o["diagnosis"]["layers"]["airtime_rf"]["findings"]))
+
+    def test_realnet_large_cluster_noise_elimination_and_honest_unknown(self):
+        """复现 4766 AP 生产大网真实结构（脱敏）：
+        1. 106 天 0.023% 历史累计 Cluster/Tunnel 心跳丢包及无关 AP 隧道不误报 POLICY_UPSTREAM；
+        2. 10 天前的 YYYY-MM-DD HH:MM:SS ARM 历史不误报"近15分钟"；
+        3. radar-logs 仅含 Pruned Intv / 6166-0 计为 0 次雷达；
+        4. 受害者 client-stats 0 字节时 CLIENT_RF 诚实降级 UNKNOWN 并提取粗表线索；
+        5. 单快照 4 条外网 443 SYN (persisted=0) 仅标 WARN；
+        6. 禁用/100%禁Ping 不产生 Nonems 或有线丢包误报。
+        """
+        t0 = 1765440000.0
+        run = _make_base_run()
+        for idx, s in enumerate(run["snaps"]):
+            s["ts"] = t0 + idx * 6.0
+        run["meta"]["started"] = "2026-12-11T16:09:53+08:00"
+        run["meta"]["ap_info"] = {"name": "AP-635-Sample", "ip": "192.0.2.236", "type": "635", "group": "dorm"}
+        # 1. 106 天历史累计 0.023% 心跳基线 + 其它无关 AP 隧道
+        run["meta"]["cluster_health"] = {
+            "available": True,
+            "members": [{"ip": "192.0.2.10", "role": "Active", "ap_cnt": 1200}],
+            "heartbeat_misses": [
+                {"peer": "192.0.2.11", "req_sent": 45792000, "current_misses": 10532},  # 0.023%
+            ],
+            "tunnel_issues": [
+                {"dst": "192.0.2.236", "heartbeats": 1500000, "missed": 280, "flags": "T", "down": False},  # 0.018%
+                {"dst": "192.0.2.99", "heartbeats": 1000, "missed": 500, "flags": "TO", "down": True},      # 无关 AP
+            ],
+        }
+        # 2. 10 天前的 YYYY-MM-DD HH:MM:SS ARM 历史 + 3. Pruned Intv 假雷达日志
+        run["meta"]["ap_arm_history"] = {
+            "available": True,
+            "raw_head": [
+                "2026-12-01 03:12:44  149E  161E  I  12",
+                "2026-11-28 02:00:01  161E  149E  N  15",
+            ],
+            "events": [
+                {"ts": "2026-12-01 03:12:44", "old": "149E", "new": "161E", "reason": "I"},
+                {"ts": "2026-11-28 02:00:01", "old": "161E", "new": "149E", "reason": "N"},
+            ],
+        }
+        run["meta"]["ap_radar_logs"] = {
+            "available": True,
+            "events": ["Radar logs:", "Pruned Intv:", "6166-0", "0-0"],
+        }
+        # 4. 受害者 client-stats 0 字节（空）+ 粗表线索（SNR=24 低于同 AP 邻居中位数 40，单轮 Rx=6Mbps，长眠）
+        vmac = run["meta"]["victim_mac"]
+        for idx, s in enumerate(run["snaps"]):
+            s["stations"] = {}
+            s["station_errors"] = {vmac: "empty_response_0_bytes"}
+            orig = dict(s["client_table"]["rows"][0])
+            s["client_table"] = {"rows": [
+                dict(orig, mac=vmac, ack_snr=24, tx_rate=240, rx_rate=(6 if idx == 0 else 240), ps_state="Asleep"),
+                dict(orig, mac="11:22:33:44:55:01", ack_snr=42, tx_rate=480, rx_rate=480, ps_state="Awake"),
+                dict(orig, mac="11:22:33:44:55:02", ack_snr=40, tx_rate=480, rx_rate=480, ps_state="Awake"),
+            ]}
+        # 5. 单快照 4 条 Google 443 SYN (persisted=0)
+        run["meta"]["client_evidence_start"]["commands"]["datapath_sessions"] = {
+            "available": True, "host": "10.10.0.10", "ip": "10.30.50.10",
+            "total_sessions": 40, "deny_count": 0, "deny_samples": [], "nosyn_count": 0, "nosyn_samples": [],
+            "unanswered_count": 0, "dns_unanswered_count": 0, "unanswered_samples": [],
+        }
+        run["meta"]["client_evidence_end"]["commands"]["datapath_sessions"] = {
+            "available": True, "host": "10.10.0.10", "ip": "10.30.50.10",
+            "total_sessions": 44, "deny_count": 0, "deny_samples": [], "nosyn_count": 0, "nosyn_samples": [],
+            "unanswered_count": 4, "dns_unanswered_count": 0,
+            "unanswered_samples": [
+                {"src": "10.30.50.10", "dst": "172.217.160.10", "prot": "6", "dport": "443", "pkts": 3, "flags": "CI"},
+                {"src": "10.30.50.10", "dst": "172.217.160.11", "prot": "6", "dport": "443", "pkts": 3, "flags": "CI"},
+                {"src": "10.30.50.10", "dst": "172.217.160.12", "prot": "6", "dport": "443", "pkts": 3, "flags": "CI"},
+                {"src": "10.30.50.10", "dst": "172.217.160.13", "prot": "6", "dport": "443", "pkts": 3, "flags": "CI"},
+            ],
+        }
+        # 6. 100% 禁 Ping（AC 与终端均为 0 回包，None ms）
+        run["meta"]["ping_probe"] = {
+            "available": True, "ac_host": "10.10.0.10", "victim_ip": "10.30.50.10", "icmp_blocked": True,
+            "ac": {"sent": 20, "recv": 0, "loss_pct": 100.0, "min_ms": None, "avg_ms": None, "p95_ms": None, "jitter_ms": None},
+            "client": {"sent": 20, "recv": 0, "loss_pct": 100.0, "min_ms": None, "avg_ms": None, "p95_ms": None, "jitter_ms": None},
+            "samples": [],
+        }
+        o = _analyze_obj(run)
+        layers = o["diagnosis"]["layers"]
+        # Cluster/Tunnel 历史累计 0.023% 不报警
+        self.assertEqual(layers["cluster_policy"]["status"], "OK")
+        # 10 天前 ARM 和 Pruned Intv 假雷达不报警
+        self.assertEqual(layers["airtime_rf"]["status"], "OK")
+        self.assertNotIn("近 15 分钟", " ".join(layers["airtime_rf"]["findings"]))
+        self.assertNotIn("雷达", " ".join(layers["airtime_rf"]["findings"]))
+        # 0 字节 client-stats 诚实降级 UNKNOWN，且包含粗表线索
+        self.assertEqual(layers["client_rf"]["status"], "UNKNOWN")
+        rf_txt = " ".join(layers["client_rf"]["findings"] + layers["client_rf"]["missing"])
+        self.assertIn("6 Mbps", rf_txt)
+        self.assertIn("低 18 dB", rf_txt)
+        # 单快照 Google SYN 仅 WARN，不报 ISSUE；且禁 Ping 不报有线丢包
+        self.assertEqual(layers["upstream_net"]["status"], "WARN")
+        self.assertNotIn("Nonems", " ".join(layers["upstream_net"]["findings"]))
+        # HTML/Excel 报告不含 Nonems 且不渲染无效 Ping 卡片
+        with tempfile.TemporaryDirectory() as td:
+            hp = os.path.join(td, "r.html")
+            xp = os.path.join(td, "r.xlsx")
+            report.write_html(o, hp)
+            report.write_excel(o, xp)
+            with open(hp, encoding="utf-8") as fh:
+                htxt = fh.read()
+            self.assertNotIn("Nonems", htxt)
+            self.assertNotIn("双路延迟实测", htxt)
+
+    def test_phase1_assoc_mac_guard_identity_profile_and_roaming_chain(self):
+        """Phase 1 回归：
+        1. ap_association 串台 MAC (非目标终端) 必须被丢弃，能力三态诚实标为 Unknown，绝不标 Unsupported；
+        2. MAC 匹配时准确区分 Supported / Unsupported / Unknown + OUI/随机MAC 识别；
+        3. trail-info 构建结构化漫游事件链（Source -> Target、频段解码、间隔、绝不伪造中断耗时）。
+        """
+        t0 = 1765440000.0
+        # 场景 A: 串台 MAC 保护 + 随机 MAC 识别
+        run_mm = _make_base_run()
+        run_mm["meta"]["victim_mac"] = "02:00:00:00:00:59"
+        for idx, s in enumerate(run_mm["snaps"]):
+            s["ts"] = t0 + idx * 6.0
+            s["client_table"]["rows"][0]["mac"] = "02:00:00:00:00:59"
+            if "aa:bb:cc:dd:ee:ff" in (s.get("stations") or {}):
+                s["stations"]["02:00:00:00:00:59"] = s["stations"].pop("aa:bb:cc:dd:ee:ff")
+        run_mm["meta"]["ap_association"] = {
+            "available": True, "flags": "WKVw",
+            "capabilities": ["WMM", "802.11k", "802.11v(BTM)", "802.11w(PMF)"],
+            "operational_phy": {"raw": "5GHz-HE-40-1ss", "nss": 1, "width_mhz": 40},
+            "max_capable_phy": {"raw": "5GHz-HE-80-2ss", "nss": 2, "width_mhz": 80},
+            "nss_degraded": True,
+            "assoc_row": {"mac": "02:00:00:00:00:82", "Flags": "WKVw", "phy": "5GHz-HE-40-1ss", "phy_cap": "5GHz-HE-80-2ss"},
+        }
+        o_mm = _analyze_obj(run_mm)
+        cp_mm = o_mm["client_profile"]
+        self.assertTrue(cp_mm["assoc_mac_mismatch"])
+        self.assertFalse(cp_mm["assoc_verified"])
+        self.assertIn("随机 MAC", cp_mm["vendor"])
+        self.assertEqual(cp_mm["dot11k"], "Unknown")
+        self.assertEqual(cp_mm["dot11v"], "Unknown")
+        self.assertEqual(cp_mm["dot11r"], "Unknown")
+        self.assertEqual(cp_mm["dot11w"], "Unknown")
+        self.assertFalse(o_mm["capability_audit"]["nss_degraded"])
+
+        # 场景 B: MAC 正确匹配 + 三态能力 + 结构化漫游事件链
+        run_ok = _make_base_run()
+        vmac = "a4:83:e7:38:37:18"
+        run_ok["meta"]["victim_mac"] = vmac
+        run_ok["meta"]["started"] = "2026-12-11T16:10:00+08:00"
+        for idx, s in enumerate(run_ok["snaps"]):
+            s["ts"] = t0 + idx * 6.0
+            s["client_table"]["rows"][0]["mac"] = vmac
+            if "aa:bb:cc:dd:ee:ff" in (s.get("stations") or {}):
+                s["stations"][vmac] = s["stations"].pop("aa:bb:cc:dd:ee:ff")
+        run_ok["meta"]["bss_table"] = {
+            "00:11:22:33:44:50": {"band": "5GHz", "chan": "149E"},
+            "00:11:22:33:44:40": {"band": "2.4GHz", "chan": "6"},
+        }
+        run_ok["meta"]["ap_association"] = {
+            "available": True, "flags": "WKVw",
+            "capabilities": ["WMM", "802.11k", "802.11v(BTM)", "802.11w(PMF)"],
+            "operational_phy": {"raw": "5GHz-HE-80-2ss", "nss": 2, "width_mhz": 80},
+            "max_capable_phy": {"raw": "5GHz-HE-80-2ss", "nss": 2, "width_mhz": 80},
+            "nss_degraded": False,
+            "assoc_row": {"mac": vmac, "Flags": "WKVw", "phy": "5GHz-HE-80-2ss", "phy_cap": "5GHz-HE-80-2ss"},
+        }
+        run_ok["meta"]["ap_bss_detail"] = {
+            "bss_config": {"available": True, "target_features": ["802.11k", "802.11r(FT)", "802.11w(PMF)"], "target_vap": {}},
+        }
+        run_ok["meta"]["client_evidence_end"]["commands"]["trail_info"] = {
+            "tables": {
+                "Mobility Trail": [
+                    {"Timestamp": "Dec 11 16:02:00", "AP Name": "AP-635-Sample", "BSSID": "00:11:22:33:44:50"},
+                    {"Timestamp": "Dec 11 16:04:00", "AP Name": "AP-635-Sample", "BSSID": "00:11:22:33:44:40"},
+                    {"Timestamp": "Dec 11 16:06:00", "AP Name": "AP-635-Sample", "BSSID": "00:11:22:33:44:50"},
+                ],
+                "Deauth Reason": [],
+                "Alerts": [],
+            }
+        }
+        o_ok = _analyze_obj(run_ok)
+        cp_ok = o_ok["client_profile"]
+        self.assertTrue(cp_ok["assoc_verified"])
+        self.assertEqual(cp_ok["vendor"], "Apple")
+        self.assertEqual(cp_ok["dot11k"], "Supported")
+        self.assertEqual(cp_ok["dot11v"], "Supported")
+        self.assertEqual(cp_ok["dot11r"], "Unsupported")
+        self.assertEqual(cp_ok["dot11w"], "Supported")
+
+        rc = o_ok["roaming_chain"]
+        self.assertTrue(rc["available"])
+        self.assertEqual(rc["total_roams"], 2)
+        self.assertEqual(rc["events"][0]["source_band"], "5GHz")
+        self.assertEqual(rc["events"][0]["target_band"], "2.4GHz")
+        self.assertIsNone(rc["events"][0]["roam_duration_ms"])
+        self.assertEqual(rc["events"][0]["roam_method"], "完整认证回退 (未协商 11r)")
+        self.assertTrue(rc["events"][0]["same_ap_band_switch"])
+
+        with tempfile.TemporaryDirectory() as td:
+            hp = os.path.join(td, "p1.html")
+            xp = os.path.join(td, "p1.xlsx")
+            report.write_html(o_ok, hp)
+            report.write_excel(o_ok, xp)
+            with open(hp, encoding="utf-8") as fh:
+                ht = fh.read()
+            self.assertIn("Client Identity Profile", ht)
+            self.assertIn("漫游事件链", ht)
+            self.assertIn("Supported", ht)
+            self.assertIn("Unsupported", ht)
+
+    def test_phase2_client_info_driver_fallback_real_aos813(self):
+        """Phase 2 回归（基于真实 AOS 8.13.0.1 show ap debug client-info 输出）：
+        1. 精确解析 wl sta_info 驱动输出（MCS/NSS/BW/GI、过滤 0 哨兵逐天线 RSSI/底噪、11k/11v、随机 MAC 穿透 IE OUI 00:17:F2）；
+        2. client-stats 为 0 字节时，双快照窗口增量健康 -> 升级为 OK；重传耗尽丢包/高重传 -> 精准捕获 ISSUE！
+        """
+        raw_start = """
+Client Info
+-----------
+client-mac 02:00:00:00:00:59 at wifi0 aruba000
+wl -i aruba000 sta_info 02:00:00:00:00:59
+[VER 8] STA 02:00:00:00:00:59:
+         chanspec 149/80 (0xe09b)
+         idle 25 seconds
+         in network 5264 seconds
+         state: AUTHENTICATED ASSOCIATED AUTHORIZED
+         flags 0x51e13b: BRCM WME PS N_CAP VHT_CAP HE_CAP AMPDU AMSDU
+         OMI 0x0271: 80Mhz rx=2ss tx=2ss ER_SU_DISABLE UL_MU_DISABLE
+         tx failures: 1
+         rx data pkts: 142068
+         rx decrypt failures: 0
+         per antenna average rssi of rx data frames: -39 -34 0 0
+         per antenna noise floor: -92 -92 0 0
+         tx total pkts sent: 128021
+         tx pkts retries: 1922
+         tx pkts retry exhausted: 1
+         rx total pkts retried: 2421
+smoothed rssi: -34
+tx nrate
+he mcs 11 Nss 1 Tx Exp 1 bw80 ldpc 2xLTF GI 0.8us auto
+rx nrate
+he mcs 10 Nss 2 Tx Exp 0 bw80 ldpc 2xLTF GI 1.6us auto
+wnm
+0x1:  BSS-Transition
+VENDOR OUI VALUE[0] 00:17:F2
+VENDOR OUI VALUE[1] 00:90:4C
+VENDOR OUI VALUE[2] 00:10:18
+VENDOR OUI VALUE[3] 00:50:F2
+link bandwidth = 80 MHZ
+RRM capability = 0x0
+"""
+        ci_s = collect.parse_client_info_text(raw_start)
+        self.assertTrue(ci_s["available"])
+        self.assertEqual(ci_s["smoothed_rssi"], -34)
+        self.assertEqual(ci_s["per_ant_avg_rssi"], [-39, -34])
+        self.assertEqual(ci_s["per_ant_noise_floor"], [-92, -92])
+        self.assertEqual(ci_s["tx_nrate"]["mcs"], 11)
+        self.assertEqual(ci_s["tx_nrate"]["nss"], 1)
+        self.assertEqual(ci_s["rx_nrate"]["mcs"], 10)
+        self.assertEqual(ci_s["rx_nrate"]["nss"], 2)
+        self.assertTrue(ci_s["wnm_bss_transition"])
+        self.assertFalse(ci_s["rrm_supported"])
+        self.assertIn("00:17:F2", ci_s["vendor_ouis"])
+
+        # 构造健康窗口增量（client-stats 0 字节，由 client-info 兜底验证 OK）
+        ci_e_ok = json.loads(json.dumps(ci_s))
+        ci_e_ok["counters"]["tx_total_pkts_sent"] += 400
+        ci_e_ok["counters"]["tx_pkts_retries"] += 12
+        ci_e_ok["counters"]["rx_data_pkts"] += 300
+        ci_e_ok["counters"]["rx_total_pkts_retried"] += 9
+
+        run_ok = _make_base_run()
+        vmac = "02:00:00:00:00:59"
+        run_ok["meta"]["victim_mac"] = vmac
+        run_ok["meta"]["ap_association"] = {"available": False}
+        run_ok["meta"]["client_info_start"] = ci_s
+        run_ok["meta"]["client_info_end"] = ci_e_ok
+        for s in run_ok["snaps"]:
+            s["stations"] = {}
+            s["client_table"]["rows"][0]["mac"] = vmac
+        o_ok = _analyze_obj(run_ok)
+        self.assertEqual(o_ok["diagnosis"]["layers"]["client_rf"]["status"], "OK")
+        cp = o_ok["client_profile"]
+        self.assertIn("Apple", cp["vendor"])
+        self.assertIn("随机 MAC 穿透", cp["vendor"])
+        self.assertEqual(cp["dot11k"], "Unsupported")
+        self.assertEqual(cp["dot11v"], "Supported")
+        self.assertEqual(cp["current_nss"], "Tx1/Rx2ss")
+        self.assertEqual(cp["current_width"], "80 MHz")
+
+        # 构造劣化窗口增量（高重传 35% + 重传耗尽丢包 +5 -> 驱动层实锤 ISSUE）
+        ci_e_bad = json.loads(json.dumps(ci_s))
+        ci_e_bad["counters"]["tx_total_pkts_sent"] += 100
+        ci_e_bad["counters"]["tx_pkts_retries"] += 35
+        ci_e_bad["counters"]["tx_pkts_retry_exhausted"] += 5
+        run_bad = json.loads(json.dumps(run_ok))
+        run_bad["meta"]["client_info_end"] = ci_e_bad
+        o_bad = _analyze_obj(run_bad)
+        self.assertEqual(o_bad["diagnosis"]["layers"]["client_rf"]["status"], "ISSUE")
+        self.assertEqual(o_bad["diagnosis"]["primary_layer"], "CLIENT_RF")
+
+    def test_server_test_connection_endpoint(self):
+        """验证 server.py /api/test-connection（无套接字纯内存调用）：非法 IP 返回 400；正常连接返回逐项 checks 并调用 logout()。"""
+        import io
+        from unittest import mock
+        sys.path.insert(0, os.path.join(ROOT, "app"))
+        import server as srv
+        srv.TOKEN = "test-tok-410"
+
+        def _invoke(payload_dict):
+            raw = json.dumps(payload_dict).encode("utf-8")
+            h = srv.Handler.__new__(srv.Handler)
+            h.path = "/api/test-connection"
+            h.headers = {"X-Token": "test-tok-410", "Content-Length": str(len(raw))}
+            h.rfile = io.BytesIO(raw)
+            captured = {}
+            def _fake_send(code, body, ctype="application/json"):
+                captured["code"] = code
+                captured["body"] = body
+            h._send = _fake_send
+            h.do_POST()
+            return captured["code"], captured["body"]
+
+        # 1) 非法 IP -> 400
+        c1, b1 = _invoke({"hosts": "not-an-ip", "user": "ro", "password": "pw"})
+        self.assertEqual(c1, 400)
+        self.assertIn("IP 不合法", b1.get("error", ""))
+
+        # 2) Mock ArubaClient 正常连接 -> 200 + 5 项 checks + logout 调用
+        fake_cli = mock.MagicMock()
+        fake_cli.run.return_value = mock.MagicMock(
+            tables={"Cluster Info": [{"Peer IP Address": "10.10.0.11"}, {"Peer IP Address": "10.10.0.12"}]}
+        )
+        with mock.patch.object(srv.aruba_ro, "ArubaClient", return_value=fake_cli), \
+             mock.patch.object(srv.collect_mod, "probe_version",
+                               return_value={"ac_model": "Aruba9240", "aos_version": "8.13.0.1"}):
+            c2, b2 = _invoke({"hosts": "10.10.0.10", "user": "ro", "password": "pw", "verify_tls": False})
+        self.assertEqual(c2, 200)
+        self.assertTrue(b2["ok"])
+        self.assertEqual(b2["ac_model"], "Aruba9240")
+        self.assertEqual(b2["cluster_count"], 3)
+        self.assertEqual(len(b2["checks"]), 5)
+        fake_cli.logout.assert_called_once()
 
 
 class RealDatasetsReplayTests(unittest.TestCase):

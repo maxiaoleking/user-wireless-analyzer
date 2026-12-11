@@ -609,7 +609,7 @@ def classify_datapath_rows(rows, client_ip):
                 inbound_deny.append(compact)
             else:
                 biz_deny.append(compact)
-        if "Y" in flag_set:
+        if "Y" in flag_set and prot.lower() in ("6", "tcp"):
             nosyn_rows.append(compact)
 
         # 建立双向五元组索引以核验上游真实回包 (Client <-> Peer)
@@ -862,7 +862,7 @@ def probe_client_match_history(client, mac):
             raw_lines = r.text_lines()
             if any("needs to be executed on mm" in str(l).lower() for l in raw_lines):
                 mm_note = "AOS8 受管架构下该命令需在 MM (Mobility Conductor) 执行"
-                continue
+                break
             rows = _all_rows(r)
             lines = [l for l in raw_lines
                      if (mac.lower() in l.lower() or "steer" in l.lower())
@@ -919,20 +919,27 @@ def probe_ap_association(client, ap, mac):
         arows = _ghost_filter(res.table("Association Table", required=False))
         ml = mac.lower()
         if arows:
-            matched = [x for x in arows if ml in json.dumps(x, ensure_ascii=False).lower()]
-            if matched:
-                arows = matched
+            matched = [
+                x for x in arows
+                if str(x.get("mac") or "").strip().lower() == ml
+                or (not x.get("mac") and ml in json.dumps(x, ensure_ascii=False).lower())
+            ]
+            # 严格校验 MAC 匹配：绝不把同 AP 其他客户端的关联行错挂给目标终端！
+            arows = matched
         if not arows:
             for tname, trows in res.tables.items():
                 if str(tname).strip().lower().endswith("stats"):
                     continue
-                cand = [x for x in _ghost_filter(trows)
-                        if ml in json.dumps(x, ensure_ascii=False).lower()]
+                cand = [
+                    x for x in _ghost_filter(trows)
+                    if str(x.get("mac") or "").strip().lower() == ml
+                    or (not x.get("mac") and ml in json.dumps(x, ensure_ascii=False).lower())
+                ]
                 if cand:
                     arows = cand
                     break
         stats_kv = res.kv()
-        if not arows and not stats_kv:
+        if not arows:
             return None
         a0 = arows[0] if arows else {}
         flags_raw = str(a0.get("Flags") or "").strip()
@@ -976,6 +983,154 @@ def probe_ap_association(client, ap, mac):
         return {"host": client.host, "available": False, "rows": []}
     except ArubaError as e:
         return {"host": client.host, "available": False, "error": str(e)[:160]}
+
+
+def parse_client_info_text(raw_text):
+    """解析 AOS 8.x `show ap debug client-info client-mac <MAC>`（Broadcom/AP 驱动 `wl sta_info` 输出）：
+    严格提取单终端驱动层实时 MCS/NSS/BW/GI、逐天线 RSSI/底噪、累计重传/重传耗尽丢包、11k/11v 及 IE Vendor OUI。"""
+    txt = str(raw_text or "")
+    if not txt.strip():
+        return {"available": False}
+
+    def _m_int(pat):
+        m = re.search(pat, txt, re.I)
+        return int(m.group(1)) if m else None
+
+    def _m_str(pat):
+        m = re.search(pat, txt, re.I)
+        return m.group(1).strip() if m else None
+
+    def _parse_nrate(section_key):
+        m = re.search(r"^\s*%s\s*\n\s*([^\n]+)" % re.escape(section_key), txt, re.I | re.M)
+        if not m:
+            return {}
+        line = m.group(1).strip()
+        out = {"raw": line}
+        mm = re.search(r"\b(he|vht|ht|eht)\s+mcs\s+(\d+)", line, re.I)
+        if mm:
+            out["phy_mode"] = mm.group(1).upper()
+            out["mcs"] = int(mm.group(2))
+        mn = re.search(r"\bNss\s+(\d+)", line, re.I)
+        if mn:
+            out["nss"] = int(mn.group(1))
+        mb = re.search(r"\bbw(\d+)", line, re.I)
+        if mb:
+            out["bw_mhz"] = int(mb.group(1))
+        mg = re.search(r"\bGI\s+([\d.]+us)", line, re.I)
+        if mg:
+            out["gi"] = mg.group(1)
+        return out
+
+    def _parse_ant_vals(label):
+        m = re.search(r"%s\s*:\s*([-\d\s]+)" % re.escape(label), txt, re.I)
+        if not m:
+            return []
+        vals = []
+        for tok in m.group(1).split():
+            try:
+                v = int(tok)
+                if v != 0:  # 2x2 AP 未装配的第 3/4 天线链固定为 0，过滤哨兵
+                    vals.append(v)
+            except ValueError:
+                pass
+        return vals
+
+    flags_raw = _m_str(r"flags\s+0x[0-9a-f]+\s*:\s*([^\n]+)") or ""
+    flags_list = [f.strip() for f in flags_raw.split() if f.strip()]
+
+    omi_line = _m_str(r"OMI\s+0x[0-9a-f]+\s*:\s*([^\n]+)") or ""
+    omi = {"raw": omi_line} if omi_line else {}
+    if omi_line:
+        mw = re.search(r"(\d+)\s*Mhz", omi_line, re.I)
+        mr = re.search(r"rx\s*=\s*(\d+)ss", omi_line, re.I)
+        mt = re.search(r"tx\s*=\s*(\d+)ss", omi_line, re.I)
+        if mw:
+            omi["width_mhz"] = int(mw.group(1))
+        if mr:
+            omi["rx_nss"] = int(mr.group(1))
+        if mt:
+            omi["tx_nss"] = int(mt.group(1))
+
+    # WNM (802.11v) 与 RRM (802.11k)
+    wnm_bss_transition = None
+    wm = re.search(r"^\s*wnm\s*\n\s*([^\n]+)", txt, re.I | re.M)
+    if wm:
+        wline = wm.group(1)
+        if re.search(r"BSS-?Transition", wline, re.I):
+            wnm_bss_transition = True
+        elif re.match(r"^0x0\b", wline.strip(), re.I):
+            wnm_bss_transition = False
+
+    rrm_hex = _m_str(r"RRM\s+capability\s*=\s*(0x[0-9a-f]+)")
+    rrm_supported = None
+    if rrm_hex is not None:
+        try:
+            rrm_supported = int(rrm_hex, 16) != 0
+        except ValueError:
+            pass
+
+    vendor_ouis = [
+        m.upper() for m in re.findall(r"VENDOR\s+OUI\s+VALUE\[\d+\]\s+([0-9a-f]{2}:[0-9a-f]{2}:[0-9a-f]{2})", txt, re.I)
+    ]
+
+    counters = {
+        "tx_total_pkts_sent": _m_int(r"tx\s+total\s+pkts\s+sent\s*:\s*(\d+)"),
+        "tx_pkts_retries": _m_int(r"tx\s+pkts\s+retries\s*:\s*(\d+)"),
+        "tx_pkts_retry_exhausted": _m_int(r"tx\s+pkts\s+retry\s+exhausted\s*:\s*(\d+)"),
+        "tx_failures": _m_int(r"tx\s+failures\s*:\s*(\d+)"),
+        "rx_data_pkts": _m_int(r"rx\s+data\s+pkts\s*:\s*(\d+)"),
+        "rx_total_pkts_retried": _m_int(r"rx\s+total\s+pkts\s+retried\s*:\s*(\d+)"),
+        "rx_decrypt_failures": _m_int(r"rx\s+decrypt\s+failures\s*:\s*(\d+)"),
+    }
+
+    has_signal = bool(
+        _m_int(r"smoothed\s+rssi\s*:\s*(-?\d+)") is not None
+        or counters["tx_total_pkts_sent"] is not None
+        or flags_list
+    )
+    if not has_signal:
+        return {"available": False}
+
+    return {
+        "available": True,
+        "ts": time.time(),
+        "chanspec": _m_str(r"chanspec\s+([^\n]+)"),
+        "idle_s": _m_int(r"idle\s+(\d+)\s+seconds"),
+        "in_network_s": _m_int(r"in\s+network\s+(\d+)\s+seconds"),
+        "state": _m_str(r"state\s*:\s*([^\n]+)"),
+        "flags": flags_list,
+        "ps_active": "PS" in flags_list,
+        "omi": omi,
+        "link_bandwidth_mhz": _m_int(r"link\s+bandwidth\s*=\s*(\d+)\s*MHZ"),
+        "smoothed_rssi": _m_int(r"smoothed\s+rssi\s*:\s*(-?\d+)"),
+        "per_ant_avg_rssi": _parse_ant_vals("per antenna average rssi of rx data frames"),
+        "per_ant_noise_floor": _parse_ant_vals("per antenna noise floor"),
+        "tx_nrate": _parse_nrate("tx nrate"),
+        "rx_nrate": _parse_nrate("rx nrate"),
+        "wnm_bss_transition": wnm_bss_transition,
+        "rrm_cap_hex": rrm_hex,
+        "rrm_supported": rrm_supported,
+        "vendor_ouis": vendor_ouis,
+        "counters": counters,
+    }
+
+
+def probe_client_info(client, mac):
+    """按需驱动层兜底采集 (`show ap debug client-info client-mac <MAC>`)：
+    仅在 client-stats 0 字节或 ap_association 不可用时触发，严格限定单 MAC 作用域。"""
+    if not mac:
+        return {"available": False}
+    try:
+        safe_mac = validate_cli_arg(mac, "MAC地址")
+        r = client.run("show ap debug client-info client-mac %s" % safe_mac)
+    except EmptyResponse:
+        return {"host": client.host, "available": False, "note": "0 字节响应"}
+    except ArubaError as e:
+        return {"host": client.host, "available": False, "error": str(e)[:160]}
+    raw_txt = "\n".join(r.text_lines())
+    parsed = parse_client_info_text(raw_txt)
+    parsed["host"] = client.host
+    return parsed
 
 
 def probe_ap_arm_rf_summary(client, ap):
@@ -1298,13 +1453,11 @@ def probe_cluster_health(client, client_vlan=None, ap_ip=None, peer_uac_ip=None)
                 ln)
             if m_tn:
                 tid, tsrc, tdst, tprt, tmtu, tbss, dec, enc, hbts, seqn, miss, ooo, tflg = m_tn.groups()
-                relevant = True
-                if (ap_ip or peer_uac_ip) and tdst not in (ap_ip, peer_uac_ip) and tsrc not in (ap_ip, peer_uac_ip):
-                    # 仍保留有丢包或 Cluster 标志 u/b/t 的隧道
-                    if int(miss) == 0 and "O" not in tflg and not any(c in tflg for c in ("u", "b", "t")):
-                        relevant = False
-                if not relevant:
-                    continue
+                # 大集群(4000+ AP)下严格仅保留目标 AP 与目标 UAC 相关隧道，绝不混入全网无关 AP 的历史计数！
+                if ap_ip or peer_uac_ip:
+                    targets = {x for x in (ap_ip, peer_uac_ip) if x}
+                    if tdst not in targets and tsrc not in targets:
+                        continue
                 rec_t = {
                     "id": int(tid), "src": tsrc, "dst": tdst, "prot": int(tprt),
                     "mtu": int(tmtu), "bssid_or_peer": tbss,
@@ -1379,7 +1532,7 @@ def probe_ap_assoc_failures(client, ap, mac=None):
             "victim_rows": matched[:20], "recent_rows": rows[:15]}
 
 
-def probe_ap_gre_and_system(client, ap):
+def probe_ap_gre_and_system(client, ap, include_system=True):
     """抓取 AP GRE 隧道丢包/心跳统计与系统状态（CPU 负载/内存占用/有线口协商速率）。"""
     out = {"host": client.host, "gre": {"available": False}, "system": {"available": False}}
     safe_ap = validate_cli_arg(ap, "AP名称", allow_space=True)
@@ -1412,6 +1565,8 @@ def probe_ap_gre_and_system(client, ap):
         out["gre"] = {"available": True, "kv": kv, "rows": rows[:20], "nonzero_drops": drops}
     except ArubaError as e:
         out["gre"] = {"available": False, "error": str(e)[:160]}
+    if not include_system:
+        return out
     try:
         r2 = client.run("show ap debug system-status ap-name %s" % safe_ap)
         raw_txt = "\n".join(str(x) for x in (r2.legend or []) if x)
@@ -2599,7 +2754,8 @@ def cmd_collect(a, logger=None, cancel_event=None, events_fn=None, extra_meta=No
         meta["ap_radar_logs"] = probe_ap_radar_logs(col.c, a.ap)
         meta["ap_arm_history"] = probe_ap_arm_history(col.c, a.ap)
         meta["ap_arm_rf_summary"] = probe_ap_arm_rf_summary(col.c, a.ap)
-        meta["radio_summary"] = probe_radio_summary(col.c, a.ap)
+        # 大集群下跳过全网 show ap radio-summary（4000+ AP 单次耗时 ~6s），仅靠目标 AP radio-stats advanced 精准采集
+        meta["radio_summary"] = {"available": False, "skipped": True, "radios": []}
         meta["ap_bss_detail"] = probe_bss_config_and_stats(col.c, a.ap, bssid=ctx.get("bssid"))
         meta["ap_kickout_logs"] = probe_ap_kickout_logs(col.c, a.ap, vmac)
         meta["ap_assoc_failures"] = probe_ap_assoc_failures(col.c, a.ap, vmac)
@@ -2620,12 +2776,10 @@ def cmd_collect(a, logger=None, cancel_event=None, events_fn=None, extra_meta=No
             meta["monitor_ap_list"] = {"error": str(e)[:200]}
             _log("WARN monitor ap-list 失败: %s" % str(e)[:150])
 
+        # 按架构规范已取消运维机侧 ICMP 双路 Ping 探测（避免现网禁 Ping 导致 100% 假丢包误报）
         ping_mon = None
-        if not getattr(a, "no_ping", False):
-            ping_mon = PingMonitor(ac_host=col.host, victim_ip=ctx.get("ip"), interval=2.0)
-            ping_mon.start()
-            _log("并发双路延迟探针已启动: AC=%s%s" % (
-                col.host, (", 终端=%s" % ctx["ip"]) if ctx.get("ip") else " (仅测有线基线)"))
+        meta["ping_probe"] = {"available": False, "disabled": True,
+                              "reason": "ICMP 探测已取消，改由控制器/AP 侧窗口增量射频与会话硬指标定界"}
 
         fn = os.path.join(a.outdir, "collect_%s.json" % a.tag)
         snaps = []
@@ -2657,6 +2811,20 @@ def cmd_collect(a, logger=None, cancel_event=None, events_fn=None, extra_meta=No
                 snaps.append(s)
                 n = len(s["client_table"]["rows"])
                 _log("round %d/%d  clients=%d  %.1fs" % (i + 1, a.rounds, n, s["elapsed_s"]))
+                # Phase 2 按需驱动层兜底：仅在首轮受害者 client-stats 失败/0字节 或 ap_association 不可用时触发
+                if i == 0 and vmac and not meta.get("client_info_start"):
+                    v_st = (s.get("stations") or {}).get(vmac)
+                    v_stats_empty = not (isinstance(v_st, dict) and v_st.get("kv"))
+                    assoc_miss = not (meta.get("ap_association") or {}).get("available")
+                    if v_stats_empty or assoc_miss:
+                        ci_s = probe_client_info(col.c, vmac)
+                        meta["client_info_start"] = ci_s
+                        if ci_s.get("available"):
+                            _log("驱动层兜底(start): show ap debug client-info 已触发 (RSSI=%s dBm, bw=%sMHz)"
+                                 % (ci_s.get("smoothed_rssi"), ci_s.get("link_bandwidth_mhz")))
+                        else:
+                            _log("驱动层兜底(start): show ap debug client-info 未返回有效数据 (%s)"
+                                 % (ci_s.get("note") or ci_s.get("error") or "empty"))
                 if events_fn:
                     meta["events"] = list(events_fn())
                 with open(fn, "w", encoding="utf-8") as f:
@@ -2689,10 +2857,20 @@ def cmd_collect(a, logger=None, cancel_event=None, events_fn=None, extra_meta=No
         meta["cancelled"] = cancelled
         if events_fn:
             meta["events"] = list(events_fn())
-        meta["ap_gre_system_end"] = probe_ap_gre_and_system(col.c, a.ap)
+        meta["ap_gre_system_end"] = probe_ap_gre_and_system(col.c, a.ap, include_system=False)
         if ctx.get("bssid"):
             meta["ap_bss_detail_end"] = probe_bss_config_and_stats(col.c, a.ap, bssid=ctx.get("bssid"))
         if vmac:
+            # Phase 2 按需驱动层兜底(end)：若 start 已触发或全窗口受害者 client-stats 均为空，则补采 end 形成窗口增量
+            all_v_stats_empty = snaps and all(
+                not (isinstance((sn.get("stations") or {}).get(vmac), dict) and (sn.get("stations") or {}).get(vmac).get("kv"))
+                for sn in snaps
+            )
+            if meta.get("client_info_start") or all_v_stats_empty:
+                ci_e = probe_client_info(col.c, vmac)
+                meta["client_info_end"] = ci_e
+                if ci_e.get("available"):
+                    _log("驱动层兜底(end): show ap debug client-info 已采集（窗口增量就绪）")
             try:
                 meta["client_evidence_end"] = col.client_evidence(
                     a.ap, vmac, user_host=uhost, audit_out=uac_audit, seed_user=seed_user)

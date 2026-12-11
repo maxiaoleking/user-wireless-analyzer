@@ -126,20 +126,26 @@ def _build_excel_sheets(o):
     env = o.get("env_info") or {}
     ctx = o.get("client_context") or {}
 
-    ping_txt = "未采集"
-    if pp.get("available"):
+    def _fmt_ms(val):
+        return ("%sms" % val) if val is not None else "—"
+
+    ping_txt = None
+    if pp.get("available") and not pp.get("disabled"):
         acs = pp.get("ac") or {}
         cs = pp.get("client") or {}
-        if pp.get("icmp_blocked"):
-            ping_txt = "AC均值=%sms(丢包%s%%) | 终端 %s ICMP无响应(禁Ping或跨网段隔离)" % (
-                acs.get("avg_ms"), acs.get("loss_pct"), pp.get("victim_ip"))
-        elif cs.get("sent"):
-            ping_txt = "AC均值=%sms(丢包%s%%) | 终端最低=%sms 均值=%sms P95=%sms 抖动=%sms 丢包=%s%% (附加P95=%sms)" % (
-                acs.get("avg_ms"), acs.get("loss_pct"), cs.get("min_ms"), cs.get("avg_ms"), cs.get("p95_ms"),
-                cs.get("jitter_ms"), cs.get("loss_pct"), pp.get("wifi_delta_p95_ms"))
-        elif acs.get("sent"):
-            ping_txt = "AC有线基线均值=%sms P95=%sms 丢包=%s%%" % (
-                acs.get("avg_ms"), acs.get("p95_ms"), acs.get("loss_pct"))
+        has_valid_ping = (acs.get("recv") or 0) > 0 or (cs.get("recv") or 0) > 0
+        if has_valid_ping:
+            if pp.get("icmp_blocked"):
+                ping_txt = "AC均值=%s(丢包%s%%) | 终端 %s ICMP无响应(禁Ping或跨网段隔离)" % (
+                    _fmt_ms(acs.get("avg_ms")), acs.get("loss_pct"), pp.get("victim_ip"))
+            elif cs.get("sent"):
+                ping_txt = "AC均值=%s(丢包%s%%) | 终端最低=%s 均值=%s P95=%s 抖动=%s 丢包=%s%% (附加P95=%s)" % (
+                    _fmt_ms(acs.get("avg_ms")), acs.get("loss_pct"), _fmt_ms(cs.get("min_ms")),
+                    _fmt_ms(cs.get("avg_ms")), _fmt_ms(cs.get("p95_ms")),
+                    _fmt_ms(cs.get("jitter_ms")), cs.get("loss_pct"), _fmt_ms(pp.get("wifi_delta_p95_ms")))
+            elif acs.get("sent"):
+                ping_txt = "AC有线基线均值=%s P95=%s 丢包=%s%%" % (
+                    _fmt_ms(acs.get("avg_ms")), _fmt_ms(acs.get("p95_ms")), acs.get("loss_pct"))
 
     srows = [
         ["6 维全栈主定界结论", diag.get("headline", "n/a")],
@@ -158,7 +164,10 @@ def _build_excel_sheets(o):
             (m.get("ap_info") or {}).get("group"), ctx.get("forwarding_mode") or "Tunnel")],
         ["采样轮数 / 观测窗口 (s)", "%s 轮 / %.1f s" % (o.get("rounds", 0), o.get("window_s", 0))],
         ["", ""],
-        ["双路 Ping 延迟实测 (AC有线 vs 终端无线)", ping_txt],
+    ]
+    if ping_txt:
+        srows.append(["双路 Ping 延迟实测 (AC有线 vs 终端无线)", ping_txt])
+    srows += [
         ["本 AP 射频数据空口 (% of window)",
          round(v.get("own_airtime_pct_of_window") or 0, 4)],
         ["最忙 radio (r%s) Channel Busy 均值 (%%)" % v.get("busiest_radio", "?"),
@@ -202,7 +211,40 @@ def _build_excel_sheets(o):
              if rx_mcs.get("total") else "无"],
             ["指定客户端说明", tv.get("note", "")],
         ]
+    cp = o.get("client_profile") or {}
+    if cp.get("available"):
+        srows += [
+            ["", ""],
+            ["终端身份画像 (Vendor / Type / Hostname)",
+             "%s / %s / %s (账号: %s, 在线: %s)" % (
+                 cp.get("vendor"), cp.get("device_type"), cp.get("hostname"),
+                 cp.get("username"), cp.get("age"))],
+            ["终端能力对账 (声明 / 协商 / 当前)",
+             "PHY=%s(声明 %s) | NSS=%s/%s/%s | 频宽=%s/%s/%s" % (
+                 cp.get("phy"), cp.get("advertised_phy"),
+                 cp.get("advertised_nss"), cp.get("negotiated_nss"), cp.get("current_nss"),
+                 cp.get("advertised_width"), cp.get("negotiated_width"), cp.get("current_width"))],
+            ["802.11k / 11v / 11r / 11w",
+             "11k=%s | 11v=%s | 11r=%s | 11w=%s" % (
+                 cp.get("dot11k"), cp.get("dot11v"), cp.get("dot11r"), cp.get("dot11w"))],
+        ]
     add_sheet("summary", ["项目", "值"], srows, [46, 82])
+
+    rc = o.get("roaming_chain") or {}
+    rc_evs = rc.get("events") or []
+    if rc_evs:
+        rc_rows = [[
+            ev.get("ts"),
+            "%s / %s (%s ch%s)" % (ev.get("source_ap"), ev.get("source_bssid"), ev.get("source_band"), ev.get("source_chan")),
+            "%s / %s (%s ch%s)" % (ev.get("target_ap"), ev.get("target_bssid"), ev.get("target_band"), ev.get("target_chan")),
+            "%s -> %s" % (ev.get("source_rssi") if ev.get("source_rssi") is not None else "Unknown",
+                          ev.get("target_rssi") if ev.get("target_rssi") is not None else "Unknown"),
+            ("%.1fs" % ev["interval_since_prev_s"]) if ev.get("interval_since_prev_s") is not None else "Unknown",
+            ev.get("roam_method"),
+            "是" if ev.get("same_ap_band_switch") else "否",
+        ] for ev in rc_evs]
+        add_sheet("漫游事件链", ["切换时间", "源 AP / BSSID", "目标 AP / BSSID", "前/后信号", "距上次切换", "漫游方式", "同AP跨频段"],
+                  rc_rows, [20, 34, 34, 18, 12, 22, 12])
 
     # ---- Aruba 专家处方 Playbook ----
     recs = diag.get("recommendations") or []
@@ -728,7 +770,7 @@ def write_html(o, path):
         "<title>Aruba 全栈 6 维专家因果取证报告 · %s</title>" % esc(m.get("ap") or m.get("victim_mac")),
         "<style>%s</style></head><body>" % CSS,
         "<header><div class='wrap'>",
-        "<div class='kicker'>Aruba AOS8 Full-Stack 6D Causal Forensics · v4.0.1 · show-only</div>",
+        "<div class='kicker'>Aruba AOS8 Full-Stack 6D Causal Forensics · v4.1.0 · show-only</div>",
         "<h1>Aruba 全栈 6 维无线故障因果归因报告</h1>",
         "<div class='sub'>对齐 Aruba ACMX 专家体系：UAC/AAC 双平面、Tunnel/Bridge 转发感知、双向 MCS/双 SNR 链路预算、频谱四象限细分与双向会话黑洞定界（全程只读 show）。</div>",
         "<div class='meta'>",
@@ -736,6 +778,9 @@ def write_html(o, path):
         "<span>终端 %s</span>" % esc(m.get("victim_mac") or "全 AP 体检"),
         "<span>%d 轮 · %.1fs</span>" % (o.get("rounds", 0), o.get("window_s", 0)),
         "".join(env_spans),
+        ("<span style='background:#fef6e7;color:#b4690e;border-color:#f5d08a'>⚠ AC 时钟偏差 %+.0fs（日志已换算对齐，建议核查 NTP）</span>"
+         % float((m.get("ac_clock") or {}).get("clock_offset_s") or 0))
+        if abs(float((m.get("ac_clock") or {}).get("clock_offset_s") or 0)) >= 15.0 else "",
         "</div></div></header><div class='wrap'>",
     ]
 
@@ -757,18 +802,66 @@ def write_html(o, path):
                         esc(r.get("title")), esc(r.get("action"))))
         P.append("</div>")
 
-    if pp.get("available"):
+    def _hms(val):
+        return ("%sms" % esc(val)) if val is not None else "—"
+
+    if pp.get("available") and not pp.get("disabled"):
         acs = pp.get("ac") or {}
         cs = pp.get("client") or {}
-        if pp.get("icmp_blocked"):
-            P.append("<div class='chart'><h4>双路延迟实测（ICMP Ping）</h4><p class='note'>有线至 AC(%s) 均值 <b>%sms</b> / P95 %sms / 丢包 %s%%；终端 %s <b>ICMP 无响应（禁 Ping 或跨网段隔离/NAT）</b>。</p></div>"
-                     % (esc(pp.get("ac_host")), esc(acs.get("avg_ms")), esc(acs.get("p95_ms")), esc(acs.get("loss_pct")), esc(pp.get("victim_ip"))))
-        elif cs.get("sent"):
-            P.append("<div class='chart'><h4>双路并发延迟实测（AC 有线基线 vs 终端无线端到端）</h4>"
-                     "<p class='note'>AC(%s)：均值 <b>%sms</b> · P95 %sms · 丢包 %s%% &nbsp;|&nbsp; 终端(%s)：最低 <b>%sms</b> · 均值 <b>%sms</b> · P95 <b>%sms</b> · 抖动 <b>%sms</b> · 丢包 <b>%s%%</b> &nbsp;|&nbsp; 无线附加 P95：<b>%sms</b></p></div>"
-                     % (esc(pp.get("ac_host")), esc(acs.get("avg_ms")), esc(acs.get("p95_ms")), esc(acs.get("loss_pct")),
-                        esc(pp.get("victim_ip")), esc(cs.get("min_ms")), esc(cs.get("avg_ms")), esc(cs.get("p95_ms")),
-                        esc(cs.get("jitter_ms")), esc(cs.get("loss_pct")), esc(pp.get("wifi_delta_p95_ms"))))
+        has_valid_ping = (acs.get("recv") or 0) > 0 or (cs.get("recv") or 0) > 0
+        if has_valid_ping:
+            if pp.get("icmp_blocked"):
+                P.append("<div class='chart'><h4>双路延迟实测（ICMP Ping）</h4><p class='note'>有线至 AC(%s) 均值 <b>%s</b> / P95 %s / 丢包 %s%%；终端 %s <b>ICMP 无响应（禁 Ping 或跨网段隔离/NAT）</b>。</p></div>"
+                         % (esc(pp.get("ac_host")), _hms(acs.get("avg_ms")), _hms(acs.get("p95_ms")), esc(acs.get("loss_pct")), esc(pp.get("victim_ip"))))
+            elif cs.get("sent"):
+                pmode = "TCP" if pp.get("client_probe_mode") == "tcp" else "ICMP"
+                P.append("<div class='chart'><h4>双路并发延迟实测（运维机每 2s 并发探测：AC 有线基线 vs 终端 %s）</h4>"
+                         "<p class='note'>AC(%s)：均值 <b>%s</b> · P95 %s · 丢包 %s%% &nbsp;|&nbsp; 终端(%s)：最低 <b>%s</b> · 均值 <b>%s</b> · P95 <b>%s</b> · 抖动 <b>%s</b> · 丢包 <b>%s%%</b> &nbsp;|&nbsp; 无线附加 P95：<b>%s</b>（样本 %s 包）</p></div>"
+                         % (pmode, esc(pp.get("ac_host")), _hms(acs.get("avg_ms")), _hms(acs.get("p95_ms")), esc(acs.get("loss_pct")),
+                            esc(pp.get("victim_ip")), _hms(cs.get("min_ms")), _hms(cs.get("avg_ms")), _hms(cs.get("p95_ms")),
+                            _hms(cs.get("jitter_ms")), esc(cs.get("loss_pct")), _hms(pp.get("wifi_delta_p95_ms")), esc(cs.get("sent"))))
+
+    cp = o.get("client_profile") or {}
+    if cp.get("available"):
+        def _cap_pill(val):
+            v = str(val or "Unknown")
+            if v == "Supported":
+                return "<span style='display:inline-block;padding:1px 7px;border-radius:10px;background:#e6f6ec;color:#1b7a43;font-weight:600;font-size:11.5px'>Supported</span>"
+            if v == "Unsupported":
+                return "<span style='display:inline-block;padding:1px 7px;border-radius:10px;background:#fdecec;color:#b42318;font-weight:600;font-size:11.5px'>Unsupported</span>"
+            return "<span style='display:inline-block;padding:1px 7px;border-radius:10px;background:#eef1f5;color:#5b667a;font-size:11.5px'>Unknown</span>"
+
+        st_badge = (
+            "<span style='background:#e6f6ec;color:#1b7a43;padding:2px 8px;border-radius:10px;font-size:11.5px;font-weight:600'>Connected</span>"
+            if cp.get("status") == "Connected" else
+            "<span style='background:#fdecec;color:#b42318;padding:2px 8px;border-radius:10px;font-size:11.5px;font-weight:600'>%s</span>" % esc(cp.get("status") or "Unknown")
+        )
+        mismatch_note = (
+            "<div class='note' style='color:#b4690e;margin-top:6px'>⚠ 历史抓包中的 ap_association 关联行 MAC 与目标终端不匹配，已自动丢弃以防串台，能力字段诚实标为 Unknown。</div>"
+            if cp.get("assoc_mac_mismatch") else ""
+        )
+        P.append(
+            "<div class='chart' style='margin-bottom:16px'>"
+            "<h4 style='display:flex;justify-content:space-between;align-items:center'>"
+            "<span>终端身份与能力画像（Client Identity Profile · <span class='mono'>%s</span>）</span>%s</h4>"
+            "<table style='margin-top:6px'><tbody>"
+            "<tr><th>厂商 (OUI)</th><td>%s</td><th>设备类型</th><td>%s</td><th>主机名 / 账号</th><td>%s / %s</td></tr>"
+            "<tr><th>IP / SSID / 在线时长</th><td><span class='mono'>%s</span> · %s · %s</td><th>当前 PHY</th><td class='mono'>%s</td><th>硬件声明 PHY</th><td class='mono'>%s</td></tr>"
+            "<tr><th>空间流 (声明/协商/当前)</th><td>%s / %s / <b>%s</b></td><th>频宽 (声明/协商/当前)</th><td>%s / %s / <b>%s</b></td>"
+            "<th>802.11k/v/r/w</th><td>11k %s · 11v %s · 11r %s · 11w %s</td></tr>"
+            "</tbody></table>%s</div>" % (
+                esc(cp.get("mac")), st_badge,
+                esc(cp.get("vendor")), esc(cp.get("device_type")),
+                esc(cp.get("hostname")), esc(cp.get("username")),
+                esc(cp.get("ip")), esc(cp.get("essid")), esc(cp.get("age")),
+                esc(cp.get("phy")), esc(cp.get("advertised_phy")),
+                esc(cp.get("advertised_nss")), esc(cp.get("negotiated_nss")), esc(cp.get("current_nss")),
+                esc(cp.get("advertised_width")), esc(cp.get("negotiated_width")), esc(cp.get("current_width")),
+                _cap_pill(cp.get("dot11k")), _cap_pill(cp.get("dot11v")),
+                _cap_pill(cp.get("dot11r")), _cap_pill(cp.get("dot11w")),
+                mismatch_note,
+            )
+        )
 
     P.append("<div class='layers'>")
     for _lk, lv in (diag.get("layers") or {}).items():
@@ -785,10 +878,11 @@ def write_html(o, path):
 
     # 01 时间轴 + 双向 MCS 分布
     if tv and tv.get("series"):
-        P.append("<h2><span class='num'>01</span>空口微突发、卡顿打点闭环与双向 MCS 分布</h2><div class='rule'></div>")
+        s01_title = "空口微突发、卡顿打点闭环与双向 MCS 分布" if le else "空口微突发与双向 MCS 分布"
+        P.append("<h2><span class='num'>01</span>%s</h2><div class='rule'></div>" % s01_title)
         P.append("<div class='chart'><h4>所在 Radio (r%s) Channel Busy 1s（青蓝）vs 100ms 微突发峰值（Aruba 橙虚线）</h4>"
-                 "<p class='note'>红色虚线为玩家现场标记的卡顿瞬间；微突发取自 radio-stats @ beacon intvl。</p>%s</div>"
-                 % (esc(tv.get("radio")), timeline_svg(tv["series"], le)))
+                 "<p class='note'>%s微突发取自 radio-stats @ beacon intvl。</p>%s</div>"
+                 % (esc(tv.get("radio")), "红色虚线为玩家现场标记的卡顿瞬间；" if le else "", timeline_svg(tv["series"], le)))
         P.append(mcs_html(tv.get("record")))
 
     # 02 Radio 汇总表
@@ -820,7 +914,7 @@ def write_html(o, path):
     if o.get("clients"):
         P.append("<h2><span class='num'>03</span>客户端空口、双向 MCS、双 SNR 与重传丢包</h2><div class='rule'></div>")
         P.append("<table><thead><tr><th>MAC</th><th>radio</th><th>占窗口</th>"
-                 "<th>下行Mbps</th><th>下行/上行重传</th><th>重传丢包</th><th>下行Tx MCS</th><th>上行Rx MCS</th>"
+                 "<th>下行/上行Mbps(AP视角)</th><th>下行/上行重传</th><th>重传丢包</th><th>下行Tx MCS</th><th>上行Rx MCS</th>"
                  "<th>PHY Tx/Rx</th><th>最低SNR(ACK/Rx)</th><th>WMM/PS</th></tr></thead><tbody>")
         for r in o["clients"]:
             is_v = tv and r["mac"] == tv.get("mac")
@@ -831,11 +925,14 @@ def write_html(o, path):
             ret_s = "%s / %s" % (
                 ("%.1f%%" % r["retry_rate_pct"]) if r.get("retry_rate_pct") is not None else "—",
                 ("%.1f%%" % r["rx_retry_rate_pct"]) if r.get("rx_retry_rate_pct") is not None else "—")
+            tput_s = "%s / %s" % (
+                ("%.2f" % r["tx_throughput_mbps"]) if r.get("tx_throughput_mbps") is not None else "—",
+                ("%.2f" % r["rx_throughput_mbps"]) if r.get("rx_throughput_mbps") is not None else "—")
             P.append("<tr%s><td class='mono'>%s</td><td>r%s</td><td>%.3f%%</td>"
                      "<td>%s</td><td>%s</td><td>%d</td><td>%s</td><td>%s</td><td>%s/%s</td><td>%s / %s</td><td>%d/%d</td></tr>" % (
                          " class='bad'" if is_v else "", esc(r["mac"]), esc(r.get("radio")),
                          r.get("airtime_pct_of_window") or 0,
-                         ("%.3f" % r["tx_throughput_mbps"]) if r.get("tx_throughput_mbps") is not None else "—",
+                         esc(tput_s),
                          esc(ret_s), r.get("tx_dropped_after_retry") or 0,
                          esc(mcs_s), esc(rxm_s), esc(r.get("tx_rate_end")), esc(r.get("rx_rate_end")),
                          esc(r.get("ack_snr_min")), esc(r.get("rx_snr_min")),
@@ -914,6 +1011,30 @@ def write_html(o, path):
         bl_hits = (oe.get("blacklist_hits") if oe else ([m["blacklist"]] if (m.get("blacklist") or {}).get("blacklisted") else [])) or []
         if bl_hits:
             P.append("<p class='note' style='color:#c53030;font-weight:700'>⚠ 终端命中黑名单：%s</p>" % esc(json.dumps(bl_hits, ensure_ascii=False)[:260]))
+        rc = o.get("roaming_chain") or {}
+        rc_evs = rc.get("events") or []
+        if rc_evs:
+            pp_tag = " · <b style='color:#c53030'>检测到 30 分钟内乒乓漫游</b>" if rc.get("ping_pong_30m") else ""
+            P.append("<p class='note'><b>漫游事件链（Roaming Event Chain）：</b>%s%s（注：trail-info 仅含单点记录时间，未提供精确空口中断毫秒数）。</p>"
+                     % (esc(rc.get("note") or ""), pp_tag))
+            P.append("<table><thead><tr><th>切换时间</th><th>源 AP / BSSID (频段/信道)</th><th>目标 AP / BSSID (频段/信道)</th>"
+                     "<th>前/后信号</th><th>距上次切换</th><th>漫游方式</th></tr></thead><tbody>")
+            for ev in rc_evs:
+                s_bc = ("%s ch%s" % (ev["source_band"], ev["source_chan"])) if ev.get("source_band") not in (None, "Unknown") else "Unknown"
+                t_bc = ("%s ch%s" % (ev["target_band"], ev["target_chan"])) if ev.get("target_band") not in (None, "Unknown") else "Unknown"
+                s_rs = ("%s dBm" % ev["source_rssi"]) if ev.get("source_rssi") is not None else "Unknown"
+                t_rs = ("%s dBm" % ev["target_rssi"]) if ev.get("target_rssi") is not None else "Unknown"
+                gap_t = ("%.1fs" % ev["interval_since_prev_s"]) if ev.get("interval_since_prev_s") is not None else "Unknown"
+                cls = " class='bad'" if ev.get("same_ap_band_switch") and ev.get("in_recent_30m") else ""
+                P.append("<tr%s><td class='mono'>%s</td><td class='mono'>%s / %s (%s)</td><td class='mono'>%s / %s (%s)</td>"
+                         "<td>%s → %s</td><td>%s</td><td>%s</td></tr>" % (
+                             cls, esc(ev.get("ts")),
+                             esc(ev.get("source_ap")), esc(ev.get("source_bssid")), esc(s_bc),
+                             esc(ev.get("target_ap")), esc(ev.get("target_bssid")), esc(t_bc),
+                             esc(s_rs), esc(t_rs), esc(gap_t), esc(ev.get("roam_method"))))
+            P.append("</tbody></table>")
+        elif rc.get("available"):
+            P.append("<p class='note'><b>漫游事件链：</b>%s。</p>" % esc(rc.get("note") or "无漫游记录"))
         if alerts:
             P.append("<table><thead><tr><th>Client Trail Alerts 控制器告警（共 %d 条）</th></tr></thead><tbody>" % len(alerts))
             for al in alerts[:20]:
@@ -928,14 +1049,33 @@ def write_html(o, path):
                     esc(mr.get("Timestamp")), esc(mr.get("stype")), esc(mr.get("SA")), esc(mr.get("DA")), esc(mr.get("signal")), esc(mr.get("Misc"))))
             P.append("</tbody></table>")
         if ul_items:
-            P.append("<table><thead><tr><th>user-table mac log 流水（共 %d 条）</th></tr></thead><tbody>" % len(ul_items))
-            for ui in ul_items[:30]:
+            ul_tail = ul_items[-30:]
+            P.append("<table><thead><tr><th>user-table mac log 流水（最近 %d / 共 %d 条）</th></tr></thead><tbody>" % (len(ul_tail), len(ul_items)))
+            for ui in ul_tail:
                 P.append("<tr><td class='mono'>%s</td></tr>" % esc(ui if isinstance(ui, str) else json.dumps(ui, ensure_ascii=False)[:280]))
             P.append("</tbody></table>")
         if auth_rows:
             P.append("<table><thead><tr><th>auth-tracebuf 匹配记录</th></tr></thead><tbody>")
-            for ar in auth_rows[:25]:
-                P.append("<tr><td class='mono'>%s</td></tr>" % esc(json.dumps(ar, ensure_ascii=False)[:280]))
+            cleaned_auth = []
+            for ar in auth_rows[:40]:
+                if isinstance(ar, dict) and list(ar.keys()) == ["null"]:
+                    val = str(ar.get("null") or "").strip()
+                    if val:
+                        cleaned_auth.append(val)
+                elif isinstance(ar, dict):
+                    cleaned_auth.append(json.dumps(ar, ensure_ascii=False)[:280])
+                else:
+                    cleaned_auth.append(str(ar)[:280])
+            # 若 AOS 8.13 REST 把单行拆成多个 {"null": token}，按 4 个一组或去重合并为可读摘要
+            if cleaned_auth and all(isinstance(ar, dict) and list(ar.keys()) == ["null"] for ar in auth_rows[:min(10, len(auth_rows))]):
+                seen_tok = []
+                for tok in cleaned_auth:
+                    if tok not in seen_tok:
+                        seen_tok.append(tok)
+                P.append("<tr><td class='mono'>AOS 8.13 无表头令牌汇总（%d 条原始片段）：%s</td></tr>" % (len(auth_rows), esc(" | ".join(seen_tok[:20]))))
+            else:
+                for line in cleaned_auth[:25]:
+                    P.append("<tr><td class='mono'>%s</td></tr>" % esc(line))
             P.append("</tbody></table>")
         if deauths:
             P.append("<table><thead><tr><th>时间</th><th>Deauth 原因</th><th>来源</th></tr></thead><tbody>")
@@ -946,10 +1086,16 @@ def write_html(o, path):
                     " class='bad'" if abn else "", esc(d.get("ts")), esc(d.get("reason")), esc(d.get("host") or "trail")))
             P.append("</tbody></table>")
         if roams:
-            P.append("<table><thead><tr><th>时间</th><th>AP</th><th>BSSID</th></tr></thead><tbody>")
+            bss_tbl = ((o.get("meta") or {}).get("bss_table") or {})
+            P.append("<table><thead><tr><th>时间</th><th>AP</th><th>BSSID (频段/信道)</th></tr></thead><tbody>")
             for r in roams[:20]:
+                b_raw = r.get("bssid") or ""
+                bi = bss_tbl.get(b_raw.strip().lower()) or {}
+                b_band = r.get("band") or bi.get("band")
+                b_chan = r.get("chan") or bi.get("chan")
+                b_disp = "%s (%s ch%s)" % (b_raw, b_band, b_chan or "?") if b_band else b_raw
                 P.append("<tr><td class='mono'>%s</td><td>%s</td><td class='mono'>%s</td></tr>" % (
-                    esc(r.get("ts")), esc(r.get("ap")), esc(r.get("bssid"))))
+                    esc(r.get("ts")), esc(r.get("ap")), esc(b_disp)))
             P.append("</tbody></table>")
 
     # 07 MM 手工指引
@@ -986,7 +1132,7 @@ def write_html(o, path):
     else:
         P.append("<p class='note'>无命令审计记录。</p>")
 
-    P.append("<footer>本报告由 Aruba 空口与无线全栈 6 维因果取证工具链 v4.0.1 自动生成 · 全程只读 show 命令 · 零配置下发</footer>")
+    P.append("<footer>本报告由 Aruba 空口与无线全栈 6 维因果取证工具链 v4.1.0 自动生成 · 全程只读 show 命令 · 零配置下发</footer>")
     P.append("</div>"
              "<script>if(window.self===window.top&&location.hostname==='127.0.0.1'){"
              "var b=document.createElement('button');b.textContent='← 返回主页面';"

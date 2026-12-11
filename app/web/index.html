@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>空口归因 · Aruba ACMX 6 维因果取证</title>
-<link rel="stylesheet" href="style.css?v=4.0.1">
+<link rel="stylesheet" href="style.css?v=4.1.0">
 </head>
 <body>
 <div id="app">
@@ -18,15 +18,18 @@
     </div>
     <nav>
       <button class="nav-btn" data-view="new" id="nav-new">
-        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
-        新建取证 / 导入</button>
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        新建无线取证</button>
+      <button class="nav-btn" data-view="offline" id="nav-offline">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+        离线 JSON 复盘</button>
       <button class="nav-btn" data-view="history" id="nav-history">
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M3 12h18M3 18h12"/></svg>
         任务历史</button>
     </nav>
     <div class="side-foot">
       <span class="ro-badge">只读 · show-only</span>
-      <span class="ver">v4.0.1 · ACMX 6 维因果引擎</span>
+      <span class="ver">v4.1.0 · Wireless Forensics Workbench</span>
     </div>
   </aside>
   <main id="main"></main>
@@ -53,6 +56,6 @@ setTimeout(function() {
   }
 }, 800);
 </script>
-<script src="app.js?v=4.0.1" onerror="window.__SHOW_ERR('app.js 加载失败', '无法加载 app.js?v=4.0.1 @ ' + location.href)"></script>
+<script src="app.js?v=4.1.0" onerror="window.__SHOW_ERR('app.js 加载失败', '无法加载 app.js?v=4.1.0 @ ' + location.href)"></script>
 </body>
 </html>

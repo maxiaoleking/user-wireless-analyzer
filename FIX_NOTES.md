@@ -1,4 +1,4 @@
-# Fix Notes — user-wireless-analyzer (v4.0.1 · 2026-12-11)
+# Fix Notes — user-wireless-analyzer (v4.1.0 · 2026-12-11)
 
 > **修复原则**：一切改动只服务于**精准定位客户端故障或影响客户端故障的根因**，拒绝堆砌无因果价值的采集数据。  
 > 关联审计单：[缺陷清单.md](缺陷清单.md)
@@ -76,13 +76,58 @@
 - **活跃下载场景因果优先级收口**（`analyze.py`）：
   - 当终端射频全绿、0% 丢包且平均附加延迟 `< 25ms` 时，仅偶发 Ping P95 在 `50–100ms` 降级为 `WARN`（排队/微突发抖动），不再升 `ISSUE` 压制上游 DNS/业务零回包黑洞；
   - 放宽 `MICROBURST` 判定（`mb_max >= 60 and mb_max >= max(own_r * 5, 60)`），活跃业务下仍能准确捕获 `73%` 等 100ms 微突发尖峰并标为 `WARN`（有卡顿打点命中时自动升级为 `ISSUE`）。
+- **外部专家评审吸收（2026-12-11 14:45）**：
+  - **消除轻载 5G 误判 CCI**（`analyze.py`）：外部拥塞阈值上调至 `cb >= 25%`（或 `cb >= 20%` 且 `CCA other_bss >= 18%`），`COCHANNEL_CCI` 增加 `CCA other_bss >= 12%` 校验，不再把 `18.1% Busy + 5% 他BSS` 误判为 `CCI 主导 HIGH`；动态因果链根据终端是否真有重传决定是否提及“重传”，杜绝自相矛盾。
+  - **BSSID 频段解码 + 近期 30 分钟同 AP 乒乓漫游检测**（`analyze.py`、`report.py`）：基于已采集 `bss_table` 将漫游 BSSID 解码为 `(频段 ch)`，自动捕获采样前 30 分钟内同 AP 跨频段/相邻 AP 乒乓漫游并给出 ClientMatch/BTM 排障处方。
+  - **UDP 不再误判为 `Y (No-SYN)`**（`collect.py`）：`classify_datapath_rows` 仅对 TCP（`prot == "6"`）统计 No-SYN。
+  - **报告可读性与风险分级优化**（`analyze.py`、`report.py`）：`user-table mac log` 改为展示最新 30 条（`[-30:]`）；`auth-tracebuf` 清洗 AOS 8.13 无表头 `{"null": ...}` 令牌；PoE-AF 与 GRE MTU 探测降级为 `P2 · 潜伏风险预防`；无打点时隐藏红线图注，SNR 明确标为“末轮”。
+- **时间轴交叉验证引擎与二次复核收口（2026-12-11 15:50）**：
+  - **新增 Ping × 分轮 PS 状态 / 微突发时间轴交叉验证**（`analyze.py::_correlate_ping_with_rounds`）：自动按时间戳对比 `Power-save` 轮与 `Awake` 轮 Ping 均值，直接证实省电阶跃延迟（标 `WARN` + 对照复测处方，不再误判 `CLIENT_RF HIGH`）；当高微突发轮次 Ping 反而更低（`<=20ms`）时自动反证并抑制 `MICROBURST` 误报。
+  - **消除单快照 1 条 DNS 误升 P0 与互斥双 P0**（`analyze.py`）：仅单次快照 1 条未回包（`persisted_unanswered == 0`）即使端口 53 也标 `WARN`（单点待复测异常）；内网 RFC1918 目的地址给出内网 DNS/内网路由处方，不再错套互联网 NAT 池模板；无线侧存在 `ISSUE` 时绝不输出“明确排除无线空口”。
+  - **同口径 CCA 均值展示**（`analyze.py`）：统一展示 `CCA均值(本BSS/他BSS/非Wi-Fi，非Wi-Fi峰值)`，避免均值与峰值混加。
+  - **减负与报告透明度**（`collect.py`、`report.py`）：末轮跳过耗时的重复 `show ap debug system-status`（省 3 秒 AP 开销）；`client-match history` 命中 MM 专属提示后立即停止冗余重试；顶栏对 `|clock_offset_s| >= 15s` 显式预警 AC 时钟偏差；Section 03 并列展示 `下行/上行 Mbps(AP视角)`；双路 Ping 卡片标明并发 2s 探测与样本数；无打点时 Section 01 去掉“卡顿打点闭环”字样。
+
+- **大网真实环境减法架构重构（4766 AP 集群脱敏实测复盘 · 2026-12-11 16:50）**：
+  - **彻底取消 ICMP Ping 探测**（`collect.py`、`analyze.py`、`report.py`）：停止启动 `PingMonitor`（管理网常禁 ICMP/跨网段隔离且易产生 `P95=Nonems` 或 100% 丢包假告警）；对历史采集文件若 `disabled` 或 `recv < 3` 则静默跳过，HTML/Excel 不再渲染无效 Ping 卡片或 `Nonems`。
+  - **全量历史累计计数器按目标作用域过滤 + 失效率归一化**（`collect.py`、`analyze.py`）：
+    - `probe_cluster_health` 仅保留当前目标 AP IP 与 Peer UAC IP 的隧道，不再把大网 2,045 台无关 AP 写入报告；
+    - Cluster 心跳 `MIS` 与 Tunnel `Missed` 要求状态为 `Down (O)` 或历史失效率 `>= 1%` 才报警，彻底消除 106 天 `0.023%` 累计基线引发的 `POLICY_UPSTREAM P0 HIGH` 假警报；
+    - `ap_tunnel` 对 GRE 真实丢包保持敏感，但对指定受害者时的 AP 级 `+1` 偶发 IP 分片过滤噪音（需受害者相关或窗口新增 `>= 10`）。
+  - **修复 ARM 历史日期格式与假雷达日志解析**（`analyze.py`）：
+    - `_trail_ts` 支持 `YYYY-MM-DD HH:MM:SS` 并移除无法解析时间即兜底进“近 15 分钟”的漏洞，彻底消除 10 天前旧 ARM 事件误报；
+    - `_real_radar_count` 过滤 `Radar logs:`、`Pruned Intv:` 与纯间隔行（如 `6166-0`），消除“6 次雷达事件”误报。
+  - **大网采集减负**（`collect.py`）：跳过耗时 5.7 秒的全局 `show ap radio-summary`（4,766 AP 全表），避免每次取证拉爆大集群控制器。
+  - **上游严格去噪 + 终端射频诚实降级 `UNKNOWN` + `WARN` 主结论精准提取**（`analyze.py`）：
+    - `UPSTREAM ISSUE` 严格要求 `persisted_unanswered > 0`（跨首末快照持续存在），单快照瞬态 SYN（如 Android 后台连 Google 443）仅标 `WARN`；
+    - 目标终端 `client-stats` 返回 0 字节时，`CLIENT_RF` 诚实标为 `UNKNOWN`（不再虚假标绿 `OK`），并主动提取粗表线索（单轮 Rx 跌至 `<=24 Mbps`、高 Power-save 省电占比、同 AP 横向 SNR 落差 `>=8 dB`）；
+    - `WARN` 级别主结论自动跳过正常项，精准摘取实际告警条目。
+
+- **Phase 1 架构增强：修复 `ap_association` 串台 Bug + 终端画像 + 漫游事件链（2026-12-11 17:23）**：
+  - **修复 `probe_ap_association` 串台 Bug**（`collect.py`、`analyze.py`）：回退查 AP 关联表时严格校验 `mac == victim_mac`，匹配不到宁可返回 `available=False`，并在分析层对历史抓包同样做 MAC 校验，杜绝将同 AP 其他客户端的能力/标志错挂到目标终端名下。
+  - **新增 `Client Identity Profile` 终端画像卡片**（`analyze.py`、`report.py`）：报告顶部与 Excel `summary` 展示 OUI 厂商/随机 MAC 识别、Device Type、Hostname、Username、在线时长、PHY、Advertised/Negotiated/Current NSS 与频宽，以及严格三态（`Supported` / `Unsupported` / `Unknown`）的 `802.11k/v/r/w`。
+  - **新增结构化漫游事件链 `roaming_chain`**（`analyze.py`、`report.py`）：零新增 CLI，基于 `trail-info` + `user-table mac log` 还原 `Source AP/BSSID(频段/信道) → Target AP/BSSID(频段/信道)`、漫游前后信号（缺失标 `Unknown`）、距上次切换间隔、漫游方式（`802.11r FT` / `完整认证回退` / `Unknown`）与 30 分钟乒乓标记，绝不伪造空口中断毫秒数。
+
+- **Phase 2 按需驱动层兜底（基于真实 AOS 8.13.0.1 验证 · 2026-12-11 17:30）**：
+  - **否决 `show ap debug client-deauth-reason-counters`**：真机实测证实该命令不支持 `client-mac` / `ap-name` 过滤，属于控制器全局累计计数器，严格拒绝接入以防污染单客户端排障。
+  - **接入按需 `show ap debug client-info client-mac <MAC>`**（`collect.py`、`analyze.py`）：仅在首轮受害者 `client-stats` 返回 0 字节或 `ap_association` 不可用时，于采样首/末各触发 1 次（常态零开销）。解析 Broadcom/AP 驱动 `wl sta_info` 输出，计算精确窗口增量重传率与重传耗尽丢包，并补齐实时 `Tx/Rx MCS/NSS/BW/GI`、过滤 `0` 哨兵的逐天线 RSSI/底噪、`802.11k(RRM)`、`802.11v(WNM)` 以及**随机隐私 MAC 穿透识别 IE Vendor OUI**（如 `00:17:F2` → Apple）。
 
 ---
 
 ## 四、验证结果
 
-1. **自动化回归测试**：`python3 tests/test_regression.py` — **34/34 通过（1 项真机数据集回放用例在无 `raw/` 时自动 skip）**，含覆盖上述全部 P0/P1/P2 修复的回归用例。
-2. **真机报文复跑**（现场采集 JSON，AOS 8.13.0.1 / AP-503；原始报文不入库）：
+1. **自动化回归测试**：`python3 tests/test_regression.py` — **39/39 通过（共 40 项，1 项本地 `raw/` 回放用例在无数据时自动 skip）**，含 `test_realnet_large_cluster_noise_elimination_and_honest_unknown`、`test_phase1_assoc_mac_guard_identity_profile_and_roaming_chain`、`test_phase2_client_info_driver_fallback_real_aos813` 与 `test_server_test_connection_endpoint`。
+2. **4766 AP 生产大网真机回放（AP-635 示例节点 · 106 天开机集群，已脱敏）**：
+
+| 维度 / 观测项 | 重构前 | 重构后 |
+| :--- | :--- | :--- |
+| 主定界 & 处方数 | `POLICY_UPSTREAM HIGH`（4 条虚假 P0/P1） | **`AP_TUNNEL MEDIUM`（0 条虚假 P0/P1，仅 1 条真实 P2 `POE-AF` 潜伏风险）** |
+| 2. 终端射频与延迟 | 虚假 `OK`（忽略 0 字节 `client-stats`） | **诚实 `UNKNOWN` + 粗表 3 条线索（`Rx=6Mbps` 单轮跌落、83% 省电态、SNR 低于同 AP 中位数 10 dB）** |
+| 3. 空口与微突发 | 误报“近 15 分钟 ARM 切换”+“6 次雷达” | **`OK`（0 误报，真实 r0 Busy 5.8% / 非 Wi-Fi 0.0%）** |
+| 4. AP 硬件与隧道 | 误报无关客户端 `In IP Frags_ap=+1` | **`WARN`（仅保留真实 `POE-AF` 潜伏风险）** |
+| 5. Cluster 与策略 | 误报 `ISSUE`（106 天 0.023% + 2045 台无关 AP） | **`OK`（仅核验目标 AP 与 UAC/AAC 锚点，过滤历史累计基线）** |
+| 6. 上游网络定界 | 误报 `ISSUE`（4 条单快照 Google SYN + `P95=Nonems`） | **`WARN`（明确标注单快照瞬态未回包，零 `Nonems`，零 Ping 卡片）** |
+
+3. **Lab 真机报文复跑**（现场采集 JSON，AOS 8.13.0.1 / AP-503；原始报文不入库）：
 
 | 观测项 | 修复前 | 修复后 |
 | :--- | :--- | :--- |
