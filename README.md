@@ -63,7 +63,8 @@ Python 依赖：**100% 纯标准库即可完整运行（含 `.xlsx` 与 `.html` 
 ## 桌面 App 快速使用（推荐）
 
 1. 启动 App：`open app/build/空口归因.app`（或本地调试：`python3 app/server.py --port 8765`）。
-   Windows：解压 `空口归因-4.0.1-Win10-x64.zip` 后双击 `空口归因.exe`（或 `启动空口归因.vbs`）。
+   Windows：从 [Releases](https://github.com/maxiaoleking/user-wireless-analyzer/releases) 下载 `AirtimeAnalyzer-4.0.1-Win10-x64.zip` 解压后双击 `空口归因.exe`（或 `启动空口归因.vbs`）。
+   macOS 发布包为 `AirtimeAnalyzer-4.0.1.dmg`（本仓库 `app/build.sh` 本地产物文件名为 `空口归因-4.0.1.dmg`，同一内容；GitHub Release 资产名统一为 ASCII）。
 2. **现场实时取证**：填写「故障终端 MAC」和/或「指定 AP 名称」、任一或全部 AC IP、只读账号密码，点击**「开始一键 6 维因果取证」**。
 3. **离线 JSON 导入复盘**：在新建页点击**「选择 JSON 文件导入分析…」**，无需连接控制器即可对异地采集的 `collect_*.json` / `offline_evidence.json` 运行 v4.0.1 因果分析并导出 Excel / HTML 报告。
 4. 采集中可随时点击**「★ 标记此刻游戏卡顿」**做打点闭环验证（引擎自动判定该瞬间是命中空口微突发/丢包还是实证排除无线侧）。
@@ -94,6 +95,7 @@ $PY tests/test_regression.py
 ## 支持版本矩阵与数据边界
 
 - **支持平台**：ArubaOS 8.x（MD / Mobility Conductor 架构集群、VMC 与独立 AC，完整兼容 8.6–8.13+ LSR）。
+- **发布包**：`v4.0.1` Release 资产 `AirtimeAnalyzer-4.0.1.dmg`（macOS 11+ universal，89,631,667 B，sha256 `8142be16…9cb762`）与 `AirtimeAnalyzer-4.0.1-Win10-x64.zip`（Windows 10/11 x64，12,311,398 B，sha256 `c6b1affc…69be8`）。
 - **数据边界**：仓库不含任何真实采集数据（`raw/`、`out/`、`app/build/` 均在 `.gitignore` 中）；运行时密码仅驻留任务内存，结束即清空。
 
 ## License
