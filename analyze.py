@@ -275,16 +275,318 @@ def _extract_phy_Link_details(st_seq):
     }
 
 
+def _compute_datapath_session_delta(start_dp, end_dp, start_ts, end_ts, client_ip,
+                                    ac_mgmt_ips=None):
+    """计算首末两次 datapath session 快照之间的五元组增量流量（字节/包/速率）。
+    自动过滤采集器自身访问控制器管理面(4343/443/22)的流量，避免测量污染。"""
+    if not start_dp or not end_dp:
+        return {"available": False, "reason": "仅采集到单次 datapath 快照，无法计算会话增量"}
+    if start_ts is None or end_ts is None or end_ts <= start_ts:
+        return {"available": False, "reason": "缺少有效的首末时间戳"}
+    sf = start_dp.get("flow_snapshots")
+    ef = end_dp.get("flow_snapshots")
+    if sf is None or ef is None:
+        return {"available": False, "reason": "历史采集数据未包含 flow_snapshots"}
+
+    dt = max(0.001, float(end_ts) - float(start_ts))
+    ac_ips = set(ac_mgmt_ips or ())
+    mgmt_ports = {"4343", "443", "22"}
+
+    def _is_self_mgmt(r):
+        if not ac_ips:
+            return False
+        s_ip, d_ip = str(r.get("src") or "").strip(), str(r.get("dst") or "").strip()
+        s_p, d_p = str(r.get("sport") or "").strip(), str(r.get("dport") or "").strip()
+        return ((d_ip in ac_ips and d_p in mgmt_ports)
+                or (s_ip in ac_ips and s_p in mgmt_ports))
+
+    def _fkey(r):
+        return (str(r.get("src") or ""), str(r.get("dst") or ""),
+                str(r.get("prot") or ""), str(r.get("sport") or ""),
+                str(r.get("dport") or ""))
+
+    smap = {_fkey(r): r for r in sf if not _is_self_mgmt(r)}
+    delta_flows = []
+    dl_bytes = ul_bytes = dl_pkts = ul_pkts = 0
+    matched_count = new_count = reset_count = self_filtered = 0
+
+    for r in ef:
+        if _is_self_mgmt(r):
+            self_filtered += 1
+            continue
+        k = _fkey(r)
+        eb = r.get("bytes")
+        ep = r.get("pkts")
+        if eb is None and ep is None:
+            continue
+        eb_v = int(eb or 0)
+        ep_v = int(ep or 0)
+        prev = smap.get(k)
+        if prev is not None:
+            sb_v = int(prev.get("bytes") or 0)
+            sp_v = int(prev.get("pkts") or 0)
+            if eb_v < sb_v or ep_v < sp_v:
+                reset_count += 1
+                continue
+            db = eb_v - sb_v
+            dp = ep_v - sp_v
+            is_new = False
+            matched_count += 1
+        else:
+            db = eb_v
+            dp = ep_v
+            is_new = True
+            new_count += 1
+
+        if db <= 0 and dp <= 0:
+            continue
+
+        direction = r.get("dir")
+        if not direction and client_ip:
+            if r.get("dst") == client_ip and r.get("src") != client_ip:
+                direction = "dl"
+            elif r.get("src") == client_ip and r.get("dst") != client_ip:
+                direction = "ul"
+            else:
+                direction = "other"
+
+        if direction == "dl":
+            dl_bytes += db
+            dl_pkts += dp
+        elif direction == "ul":
+            ul_bytes += db
+            ul_pkts += dp
+
+        rate_mbps = round((db * 8.0) / dt / 1e6, 3)
+        rate_pps = round(dp / dt, 1)
+        delta_flows.append({
+            "src": r.get("src"), "dst": r.get("dst"),
+            "prot": r.get("prot"), "sport": r.get("sport"), "dport": r.get("dport"),
+            "dir": direction or "other", "flags": r.get("flags") or "",
+            "delta_bytes": db, "delta_pkts": dp,
+            "rate_mbps": rate_mbps, "rate_pps": rate_pps,
+            "end_bytes": eb_v, "end_pkts": ep_v,
+            "is_new": is_new,
+        })
+
+    delta_flows.sort(key=lambda x: (x["delta_bytes"], x["delta_pkts"]), reverse=True)
+    dl_mbps = round((dl_bytes * 8.0) / dt / 1e6, 3)
+    ul_mbps = round((ul_bytes * 8.0) / dt / 1e6, 3)
+    top_dl = next((x for x in delta_flows if x["dir"] == "dl"), None)
+    top_ul = next((x for x in delta_flows if x["dir"] == "ul"), None)
+    heavy_dl = dl_mbps >= 10.0 or (top_dl is not None and (top_dl["rate_mbps"] >= 5.0 or top_dl["delta_bytes"] >= 50 * 1024 * 1024))
+    heavy_ul = ul_mbps >= 10.0 or (top_ul is not None and (top_ul["rate_mbps"] >= 5.0 or top_ul["delta_bytes"] >= 50 * 1024 * 1024))
+    return {
+        "available": True,
+        "window_s": round(dt, 1),
+        "matched_flows": matched_count,
+        "new_flows": new_count,
+        "reset_flows": reset_count,
+        "active_delta_flows": len(delta_flows),
+        "delta_dl_bytes": dl_bytes,
+        "delta_ul_bytes": ul_bytes,
+        "delta_dl_pkts": dl_pkts,
+        "delta_ul_pkts": ul_pkts,
+        "delta_dl_mbps": dl_mbps,
+        "delta_ul_mbps": ul_mbps,
+        "heavy_download": heavy_dl,
+        "heavy_upload": heavy_ul,
+        "top_delta_flows": delta_flows[:15],
+    }
+
+
+def _analyze_global_datapath(meta):
+    """分析全局 `show datapath session` 多轮快照（默认 5 次 × 5s），
+    按五元组计算逐轮增量流量，归因并排序高流量客户端。"""
+    samples = [s for s in (meta.get("global_datapath_samples") or [])
+               if isinstance(s, dict) and s.get("available") and s.get("flows") is not None]
+    if len(samples) < 2:
+        return {"available": False, "snapshots": len(samples), "top_clients": []}
+
+    umap = meta.get("global_user_map") or {}
+    target_mac = (meta.get("victim_mac") or "").strip().lower()
+    target_ip = ((meta.get("client_context") or {}).get("ip") or "").strip()
+    target_ap = (meta.get("ap") or "").strip()
+    ac_ips = {str(meta.get(k) or "").strip() for k in ("host", "user_host", "uac_host") if meta.get(k)}
+
+    def _is_priv(ip_s):
+        s = str(ip_s or "").strip()
+        return (s.startswith("10.") or s.startswith("192.168.")
+                or bool(re.match(r"^172\.(?:1[6-9]|2\d|3[01])\.", s)))
+
+    def _to_flow_map(snap):
+        mp = {}
+        for f in snap.get("flows") or []:
+            if isinstance(f, (list, tuple)) and len(f) >= 7:
+                src, dst, prot, sport, dport = str(f[0]), str(f[1]), str(f[2]), str(f[3]), str(f[4])
+                pkts, bts = int(f[5] or 0), int(f[6] or 0)
+                dest = str(f[8]) if len(f) >= 9 else ""
+            elif isinstance(f, dict):
+                src = str(f.get("src") or "")
+                dst = str(f.get("dst") or "")
+                prot = str(f.get("prot") or "")
+                sport = str(f.get("sport") or "")
+                dport = str(f.get("dport") or "")
+                pkts = int(f.get("pkts") or 0)
+                bts = int(f.get("bytes") or 0)
+                dest = str(f.get("dest") or "")
+            else:
+                continue
+            mp[(src, dst, prot, sport, dport)] = (pkts, bts, dest)
+        return mp
+
+    def _is_client_ip(ip_s, dest_s):
+        if ip_s in ac_ips:
+            return False
+        if ip_s in umap:
+            return True
+        if not umap and _is_priv(ip_s):
+            return True
+        # 若 dest 为 tunnel 隧道接口且为私网 IP，也视为无线客户端
+        if dest_s and "tunnel" in dest_s.lower() and _is_priv(ip_s):
+            return True
+        return False
+
+    fmaps = [_to_flow_map(s) for s in samples]
+    client_stats = {}
+
+    def _ensure(ip_s):
+        if ip_s not in client_stats:
+            u = umap.get(ip_s) or {}
+            mac = (u.get("mac") or "").lower() or None
+            client_stats[ip_s] = {
+                "ip": ip_s,
+                "mac": mac,
+                "name": u.get("name"),
+                "hostname": u.get("hostname"),
+                "ap_name": u.get("ap_name"),
+                "essid": u.get("essid"),
+                "role": u.get("role"),
+                "forward_mode": u.get("forward_mode"),
+                "user_type": u.get("user_type"),
+                "dl_bytes": 0, "ul_bytes": 0,
+                "dl_pkts": 0, "ul_pkts": 0,
+                "peak_dl_mbps": 0.0, "peak_ul_mbps": 0.0, "peak_total_mbps": 0.0,
+                "active_flows": 0,
+                "is_target": bool((target_ip and ip_s == target_ip) or (target_mac and mac == target_mac)),
+                "same_ap": bool(target_ap and u.get("ap_name") and u.get("ap_name") == target_ap),
+                "wireless_tunnel": False,
+            }
+        return client_stats[ip_s]
+
+    total_dt = 0.0
+    intervals = 0
+    for i in range(1, len(samples)):
+        t_prev = samples[i - 1].get("ts")
+        t_cur = samples[i].get("ts")
+        if t_prev is None or t_cur is None or t_cur <= t_prev:
+            continue
+        dt_i = max(0.001, float(t_cur) - float(t_prev))
+        total_dt += dt_i
+        intervals += 1
+        prev_m = fmaps[i - 1]
+        cur_m = fmaps[i]
+        iv_dl = {}
+        iv_ul = {}
+
+        for (src, dst, prot, sport, dport), (c_pkts, c_bytes, dest) in cur_m.items():
+            prev_val = prev_m.get((src, dst, prot, sport, dport))
+            if prev_val is not None:
+                p_pkts, p_bytes, _ = prev_val
+                if c_bytes < p_bytes or c_pkts < p_pkts:
+                    continue
+                db = c_bytes - p_bytes
+                dp = c_pkts - p_pkts
+            else:
+                db = c_bytes
+                dp = c_pkts
+            if db <= 0 and dp <= 0:
+                continue
+
+            is_tun = bool(dest and "tunnel" in dest.lower())
+            if _is_client_ip(dst, dest):
+                cs = _ensure(dst)
+                cs["dl_bytes"] += db
+                cs["dl_pkts"] += dp
+                cs["active_flows"] += 1
+                if is_tun:
+                    cs["wireless_tunnel"] = True
+                iv_dl[dst] = iv_dl.get(dst, 0) + db
+            if _is_client_ip(src, dest):
+                cs = _ensure(src)
+                cs["ul_bytes"] += db
+                cs["ul_pkts"] += dp
+                cs["active_flows"] += 1
+                if is_tun:
+                    cs["wireless_tunnel"] = True
+                iv_ul[src] = iv_ul.get(src, 0) + db
+
+        for ip_k in set(list(iv_dl.keys()) + list(iv_ul.keys())):
+            cs = client_stats[ip_k]
+            dl_mbps = (iv_dl.get(ip_k, 0) * 8.0) / dt_i / 1e6
+            ul_mbps = (iv_ul.get(ip_k, 0) * 8.0) / dt_i / 1e6
+            tot_mbps = dl_mbps + ul_mbps
+            if dl_mbps > cs["peak_dl_mbps"]:
+                cs["peak_dl_mbps"] = round(dl_mbps, 3)
+            if ul_mbps > cs["peak_ul_mbps"]:
+                cs["peak_ul_mbps"] = round(ul_mbps, 3)
+            if tot_mbps > cs["peak_total_mbps"]:
+                cs["peak_total_mbps"] = round(tot_mbps, 3)
+
+    if total_dt <= 0:
+        return {"available": False, "snapshots": len(samples), "top_clients": []}
+
+    sum_all_bytes = sum(c["dl_bytes"] + c["ul_bytes"] for c in client_stats.values())
+    rows = []
+    for cs in client_stats.values():
+        tot_b = cs["dl_bytes"] + cs["ul_bytes"]
+        if tot_b <= 0:
+            continue
+        avg_dl = round((cs["dl_bytes"] * 8.0) / total_dt / 1e6, 3)
+        avg_ul = round((cs["ul_bytes"] * 8.0) / total_dt / 1e6, 3)
+        avg_tot = round(avg_dl + avg_ul, 3)
+        share = round((tot_b / sum_all_bytes * 100.0), 1) if sum_all_bytes > 0 else 0.0
+        high = bool(avg_tot >= 5.0 or cs["peak_total_mbps"] >= 10.0 or (share >= 25.0 and tot_b >= 1024 * 1024))
+        row = dict(cs)
+        row.update({
+            "total_bytes": tot_b,
+            "avg_dl_mbps": avg_dl,
+            "avg_ul_mbps": avg_ul,
+            "avg_total_mbps": avg_tot,
+            "share_pct": share,
+            "high_traffic": high,
+        })
+        rows.append(row)
+
+    rows.sort(key=lambda x: (x["total_bytes"], x["peak_total_mbps"]), reverse=True)
+    return {
+        "available": True,
+        "snapshots": len(samples),
+        "intervals": intervals,
+        "window_s": round(total_dt, 1),
+        "total_clients_seen": len(rows),
+        "total_bytes": sum_all_bytes,
+        "max_sessions": max(s.get("total_sessions", 0) for s in samples),
+        "high_traffic_count": sum(1 for r in rows if r["high_traffic"]),
+        "top_clients": rows[:20],
+    }
+
+
 def _merge_datapath_sessions(meta):
     """合并首末两次 datapath session 快照：
     - 区分真实出向业务 ACL 拦截 (business_deny) vs 广播/NetBIOS 背景噪音 (noise_deny) vs 入向扫描保护 (inbound_deny)；
     - 合并双向零回包上游黑洞 (unanswered / dns_unanswered) 与 No-SYN (Y) / 状态丢失阻断 (DY) / Portal 重定向 (R) / 限速 (B)。
     """
     dps = []
-    for phase in ("client_evidence_start", "client_evidence_end"):
-        dp = ((meta.get(phase) or {}).get("commands") or {}).get("datapath_sessions")
-        if dp and dp.get("available"):
-            dps.append((phase, dp))
+    dp_start = ((meta.get("client_evidence_start") or {}).get("commands") or {}).get("datapath_sessions")
+    if dp_start and dp_start.get("available"):
+        dps.append(("client_evidence_start", dp_start))
+    for idx_m, dp_m in enumerate(meta.get("datapath_samples") or []):
+        if dp_m and dp_m.get("available"):
+            dps.append(("datapath_sample_%d" % (idx_m + 1), dp_m))
+    dp_end = ((meta.get("client_evidence_end") or {}).get("commands") or {}).get("datapath_sessions")
+    if dp_end and dp_end.get("available"):
+        dps.append(("client_evidence_end", dp_end))
     if not dps:
         return {"available": False, "deny_count": 0, "business_deny_count": 0,
                 "noise_deny_count": 0, "inbound_deny_count": 0,
@@ -300,8 +602,16 @@ def _merge_datapath_sessions(meta):
     from collect import _is_background_noise_flow
 
     d_phases, biz_d_phases, y_phases, unans_phases = {}, {}, {}, {}
-    d_rows, biz_d_rows, y_rows, unans_rows, redir_rows = [], [], [], [], []
-    noise_cnt, inbound_cnt, nosyn_drop_cnt, dns_unans_cnt, bw_cnt = 0, 0, 0, 0, 0
+    d_rows, biz_d_rows, y_rows, unans_rows, redir_rows, bw_rows = [], [], [], [], [], []
+    noise_cnt, inbound_cnt, nosyn_drop_cnt, dns_unans_cnt, bw_cnt, bw_self_cnt = 0, 0, 0, 0, 0, 0
+    nosyn_zero_cnt = 0
+    ac_mgmt_ips = {str(meta.get(k) or "").strip() for k in ("host", "user_host", "uac_host") if meta.get(k)}
+    ac_mgmt_ports = {"4343", "443", "22"}
+    def _is_self_diag_flow(r):
+        s_ip, d_ip = str(r.get("src") or "").strip(), str(r.get("dst") or "").strip()
+        s_p, d_p = str(r.get("sport") or "").strip(), str(r.get("dport") or "").strip()
+        return ((d_ip in ac_mgmt_ips and d_p in ac_mgmt_ports)
+                or (s_ip in ac_mgmt_ips and s_p in ac_mgmt_ports))
     client_ip = dps[-1][1].get("ip")
 
     for phase, dp in dps:
@@ -309,7 +619,21 @@ def _merge_datapath_sessions(meta):
         inbound_cnt = max(inbound_cnt, dp.get("inbound_deny_count", 0))
         nosyn_drop_cnt = max(nosyn_drop_cnt, dp.get("nosyn_drop_count", 0))
         dns_unans_cnt = max(dns_unans_cnt, dp.get("dns_unanswered_count", 0))
-        bw_cnt = max(bw_cnt, dp.get("bw_policed_count", 0))
+        raw_bw_samples = dp.get("bw_policed_samples") or []
+        if raw_bw_samples:
+            self_in_smp = sum(1 for br in raw_bw_samples if _is_self_diag_flow(br))
+            real_in_smp = len(raw_bw_samples) - self_in_smp
+            bw_self_cnt = max(bw_self_cnt, self_in_smp)
+            for br in raw_bw_samples:
+                if not _is_self_diag_flow(br) and br not in bw_rows:
+                    bw_rows.append(br)
+            # 若样本全部为采集器自身管理流量，则不把该快照计数算作限速命中
+            if real_in_smp == 0 and self_in_smp > 0:
+                bw_self_cnt = max(bw_self_cnt, int(dp.get("bw_policed_count", 0) or 0))
+            else:
+                bw_cnt = max(bw_cnt, max(0, int(dp.get("bw_policed_count", 0) or 0) - self_in_smp))
+        else:
+            bw_cnt = max(bw_cnt, dp.get("bw_policed_count", 0))
 
         # 兼容新版 business_deny_samples 与旧版/测试合成数据仅含 deny_samples 的情况
         raw_denies = dp.get("deny_samples") or []
@@ -317,6 +641,9 @@ def _merge_datapath_sessions(meta):
         biz_source = dp.get("business_deny_samples") or []
 
         for r in raw_denies:
+            if _is_self_diag_flow(r):
+                bw_self_cnt += 0  # 已在统一管理面过滤中排除
+                continue
             k = (r.get("src"), r.get("dst"), r.get("prot"), r.get("dport"), r.get("flags"))
             if k not in d_phases:
                 d_phases[k] = set()
@@ -344,8 +671,12 @@ def _merge_datapath_sessions(meta):
 
         for r in dp.get("nosyn_samples") or []:
             flags_s = str(r.get("flags") or "")
-            # 若已被 D 丢弃(DY)，归入防火墙状态阻断而非上游无响应
-            if "D" in flags_s:
+            # 若已被 D 丢弃(DY)、属于广播/NetBIOS/SMB 噪音、或为采集器自身管理面流量，统一排除
+            if "D" in flags_s or r.get("noise") or _is_self_diag_flow(r):
+                continue
+            # 零包零字节占位表项单独统计，不计入有效 Y(No-SYN) 候选数
+            if (r.get("pkts") or 0) == 0 and (r.get("bytes") or 0) == 0:
+                nosyn_zero_cnt += 1
                 continue
             k = (r.get("src"), r.get("dst"), r.get("prot"), r.get("dport"), r.get("flags"))
             if k not in y_phases:
@@ -354,6 +685,8 @@ def _merge_datapath_sessions(meta):
             y_phases[k].add(phase)
 
         for r in dp.get("unanswered_samples") or []:
+            if _is_self_diag_flow(r):
+                continue
             k = (r.get("src"), r.get("dst"), r.get("prot"), r.get("dport"))
             if k not in unans_phases:
                 unans_phases[k] = set()
@@ -368,24 +701,66 @@ def _merge_datapath_sessions(meta):
     persisted_biz_d = sum(1 for ps in biz_d_phases.values() if len(ps) >= 2)
     persisted_y = sum(1 for ps in y_phases.values() if len(ps) >= 2)
     persisted_u = sum(1 for ps in unans_phases.values() if len(ps) >= 2)
+    dp_first = dps[0][1]
+    dp_last = dps[-1][1]
+    ts_start = dp_first.get("ts") or (meta.get("client_evidence_start") or {}).get("ts")
+    ts_end = dp_last.get("ts") or (meta.get("client_evidence_end") or {}).get("ts")
+    session_delta = _compute_datapath_session_delta(dp_first, dp_last, ts_start, ts_end, client_ip,
+                                                    ac_mgmt_ips=ac_mgmt_ips)
+    sample_series = []
+    prev_dp, prev_ts = None, None
+    for idx_s, (_ph, dp_s) in enumerate(dps):
+        cur_ts = dp_s.get("ts")
+        if cur_ts is None and _ph == "client_evidence_start":
+            cur_ts = (meta.get("client_evidence_start") or {}).get("ts")
+        elif cur_ts is None and _ph == "client_evidence_end":
+            cur_ts = (meta.get("client_evidence_end") or {}).get("ts")
+        iv_dl_mbps, iv_ul_mbps = None, None
+        if prev_dp is not None and cur_ts is not None and prev_ts is not None and cur_ts > prev_ts:
+            dt_i = max(0.001, float(cur_ts) - float(prev_ts))
+            d_dl = (dp_s.get("total_dl_bytes") or 0) - (prev_dp.get("total_dl_bytes") or 0)
+            d_ul = (dp_s.get("total_ul_bytes") or 0) - (prev_dp.get("total_ul_bytes") or 0)
+            if d_dl >= 0:
+                iv_dl_mbps = round((d_dl * 8.0) / dt_i / 1e6, 3)
+            if d_ul >= 0:
+                iv_ul_mbps = round((d_ul * 8.0) / dt_i / 1e6, 3)
+        sample_series.append({
+            "seq": idx_s + 1,
+            "phase": _ph,
+            "ts": cur_ts,
+            "iso": dp_s.get("iso") or "",
+            "total_sessions": dp_s.get("total_sessions", 0),
+            "total_dl_bytes": dp_s.get("total_dl_bytes", 0),
+            "total_ul_bytes": dp_s.get("total_ul_bytes", 0),
+            "interval_dl_mbps": iv_dl_mbps,
+            "interval_ul_mbps": iv_ul_mbps,
+        })
+        prev_dp, prev_ts = dp_s, cur_ts
+    if session_delta.get("available"):
+        session_delta["sample_count"] = len(dps)
+        session_delta["sample_series"] = sample_series
     return {
         "available": True,
-        "host": dps[-1][1].get("host"), "ip": client_ip,
+        "host": dp_last.get("host"), "ip": client_ip,
         "snapshots": len(dps),
+        "sample_series": sample_series,
         "total_sessions": max(dp.get("total_sessions", 0) for _, dp in dps),
         "deny_count": len(d_rows), "persisted_deny": persisted_d,
         "business_deny_count": len(biz_d_rows), "persisted_business_deny": persisted_biz_d,
         "noise_deny_count": noise_cnt, "inbound_deny_count": inbound_cnt,
         "nosyn_count": len(y_rows), "persisted_nosyn": persisted_y,
+        "nosyn_zero_placeholder_count": nosyn_zero_cnt,
         "nosyn_drop_count": nosyn_drop_cnt,
         "unanswered_count": len(unans_rows), "persisted_unanswered": persisted_u,
         "dns_unanswered_count": dns_unans_cnt,
         "redirect_count": len(redir_rows), "redirect_samples": redir_rows[:15],
-        "bw_policed_count": bw_cnt,
+        "bw_policed_count": bw_cnt, "bw_policed_self_filtered": bw_self_cnt,
+        "bw_policed_samples": bw_rows[:15],
         "deny_samples": d_rows[:25],
         "business_deny_samples": biz_d_rows[:25],
         "nosyn_samples": y_rows[:25],
         "unanswered_samples": unans_rows[:25],
+        "session_delta": session_delta,
     }
 
 
@@ -890,8 +1265,9 @@ def analyze(path, hog_share=30.0, min_airtime_pct=1.0, verbose=True,
         })
     out["victims"] = victims
 
-    # ---- datapath session 双向与噪音清洗汇总 ----
+    # ---- datapath session 双向与噪音清洗汇总 + 全局高流量客户端 ----
     out["datapath_summary"] = _merge_datapath_sessions(meta)
+    out["global_datapath_top"] = _analyze_global_datapath(meta)
 
     # ---- 双路 Ping 延迟/抖动/丢包实测 ----
     out["ping_summary"] = meta.get("ping_probe") or {"available": False}
@@ -1116,6 +1492,9 @@ def _cochannel_band(meta, radio_info, band="5GHz"):
                 overlap_list = sorted(inter)
                 if n_pri == p:
                     overlap_kind = "cochannel"
+                elif nset == myset:
+                    # 占用完全相同的 40/80/160MHz 信道块（如 149E/80MHz 与 153E/80MHz），属同信道块 OBSS/CCI 而非 ACI
+                    overlap_kind = "cochannel_diff_primary"
                 elif n_pri in myset:
                     overlap_kind = "pri_on_sec_collision"
                 else:
@@ -1580,21 +1959,50 @@ def _target_victim(vmac, rows, snaps, per_radio, radio_info, dt, min_airtime_pct
     if rec.get("rx_retry_rate_pct") is not None and rec["rx_retry_rate_pct"] >= 20.0 and rec.get("rx_retry_sample_sufficient"):
         self_sig.append("上行重传率 %.1f%%（样本 %d 帧）" % (rec["rx_retry_rate_pct"], rec["rx_data_frames"]))
 
-    # 7) WMM 语音/视频队列丢包、缓冲耗尽、U-APSD 溢出与多天线极化严重失衡
+    # 7) WMM 语音/视频队列丢包、缓冲耗尽、U-APSD 溢出与多天线极化失衡（引入增量丢包率与反证消歧）
+    obs_sig = []
     if (rec.get("ps_timeouts") or 0) > 0:
         self_sig.append("AP 省电缓冲队列超时丢包 %d 次 (Powersave Queue Timeouts)" % rec["ps_timeouts"])
     if (rec.get("tx_dropped_no_buffer") or 0) > 0:
         self_sig.append("AP 发送缓冲区耗尽丢包 %d 帧 (Tx Dropped No Buffer)" % rec["tx_dropped_no_buffer"])
     if (rec.get("tx_uapsd_overflow") or 0) > 0:
         self_sig.append("WMM U-APSD 省电队列溢出丢包 %d 帧 (Tx UAPSD OverflowDrop)" % rec["tx_uapsd_overflow"])
-    if (rec.get("wmm_vo_drops") or 0) > 0 or (rec.get("wmm_vi_drops") or 0) > 0 or (rec.get("wmm_be_drops") or 0) >= 10:
-        self_sig.append("WMM 队列丢包 VO=%d / VI=%d / BE=%d"
-                        % (rec["wmm_vo_drops"], rec.get("wmm_vi_drops", 0), rec["wmm_be_drops"]))
+    vo_d = int(rec.get("wmm_vo_drops") or 0)
+    vi_d = int(rec.get("wmm_vi_drops") or 0)
+    be_d = int(rec.get("wmm_be_drops") or 0)
+    tot_wmm_d = vo_d + vi_d + be_d
+    tx_p = int(rec.get("tx_pkts") or 0)
+    if tot_wmm_d > 0:
+        wmm_pct = (tot_wmm_d / tx_p * 100.0) if tx_p > 0 else None
+        wmm_strong = (
+            (vo_d >= 10 or vi_d >= 10 or be_d >= 50)
+            and (wmm_pct is None or wmm_pct >= 1.0 or tot_wmm_d >= 100)
+        )
+        if wmm_strong:
+            pct_txt = ("（占总发包 %.2f%%）" % wmm_pct) if wmm_pct is not None else ""
+            self_sig.append("WMM 队列丢包 VO=%d / VI=%d / BE=%d%s" % (vo_d, vi_d, be_d, pct_txt))
+        elif vo_d > 0 or vi_d > 0 or be_d >= 10:
+            pct_txt = ("（占总发包 %.3f%%）" % wmm_pct) if wmm_pct is not None else ""
+            obs_sig.append("观察项：WMM 队列存在少量丢包计数 VO=%d / VI=%d / BE=%d%s，未达强证据阈值，建议结合业务时间确认是否为窗口新增。"
+                           % (vo_d, vi_d, be_d, pct_txt))
     if (rec.get("ctl_chain_imbalance_db") or 0) >= 12 and (rec.get("rx_pkts") or 0) >= MIN_RETRY_PKTS:
-        self_sig.append("AP 多天线链上行接收信噪比极化严重不均 (差值 %ddB: %s)"
-                        % (rec["ctl_chain_imbalance_db"],
-                           "/".join("%s=%sdB" % (k, v) for k, v in sorted((rec.get("ctl_chain_snrs") or {}).items()))))
+        chain_desc = "/".join("%s=%sdB" % (k, v) for k, v in sorted((rec.get("ctl_chain_snrs") or {}).items()))
+        link_degraded = (
+            (rec.get("ack_snr_end") is not None and rec["ack_snr_end"] <= 20)
+            or (rec.get("rx_snr_end") is not None and rec["rx_snr_end"] <= 18)
+            or (rec.get("retry_rate_pct") is not None and rec["retry_rate_pct"] >= 15.0)
+            or (rec.get("rx_retry_rate_pct") is not None and rec["rx_retry_rate_pct"] >= 15.0)
+            or (rec.get("tx_rate_end") is not None and rec["tx_rate_end"] <= 100)
+            or (rec.get("rx_rate_end") is not None and rec["rx_rate_end"] <= 100)
+        )
+        if link_degraded:
+            self_sig.append("AP 多天线链上行接收信噪比极化严重不均 (差值 %ddB: %s)"
+                            % (rec["ctl_chain_imbalance_db"], chain_desc))
+        else:
+            obs_sig.append("观察项：AP 天线链间上行 SNR 差值 %ddB（%s），但整体 SNR/PHY/重传表现良好，暂不作为 CLIENT_RF 强证据，建议核实天线极化/空间位置及统计口径。"
+                           % (rec["ctl_chain_imbalance_db"], chain_desc))
     tv["self_signal_flags"] = self_sig
+    tv["observation_flags"] = obs_sig
 
     attr, sub_attr, note = _classify_airtime_attribution(pr, min_airtime_pct)
     tv["attribution"] = attr
@@ -1823,7 +2231,7 @@ def _mm_manual_guide(missing_items):
 
 
 def _status_badge(st):
-    return {"ISSUE": "强证据", "WARN": "疑似异常", "OK": "已排除", "UNKNOWN": "证据缺失"}.get(st, st)
+    return {"ISSUE": "强证据", "WARN": "疑似异常", "OK": "未见异常", "UNKNOWN": "证据缺失"}.get(st, st)
 
 
 def _build_env_info(meta, cmd_summary):
@@ -2198,8 +2606,9 @@ def _build_roaming_chain(meta, ce, t0, t1, cap_audit=None):
 
     default_method = _infer_roam_method()
 
-    # 构建相邻跳转链: prev -> cur
+    # 构建相邻跳转链: prev -> cur（按 (ts, source_bssid, target_bssid) 去重，防止 trail 重复行虚增漫游次数）
     events = []
+    seen_roam_keys = set()
     prev = None
     for r in mob_sorted:
         cur_ap = r.get("ap") or "Unknown"
@@ -2212,7 +2621,11 @@ def _build_roaming_chain(meta, ce, t0, t1, cap_audit=None):
                 (prev.get("bssid") or "").lower() == (r.get("bssid") or "").lower()
                 and (prev.get("bssid") or "") != ""
             )
-            if not same_bssid:
+            # 以 (ts, 无向 BSSID 对) 去重，合并 Mobility Trail 同一秒的正反向镜像记录
+            b_pair = tuple(sorted([(prev.get("bssid") or "").lower(), cur_bssid.lower()]))
+            rkey = (str(r.get("ts") or ""), b_pair)
+            if not same_bssid and rkey not in seen_roam_keys:
+                seen_roam_keys.add(rkey)
                 gap_s = None
                 if prev.get("epoch") is not None and r.get("epoch") is not None:
                     diff = round(r["epoch"] - prev["epoch"], 1)
@@ -2614,12 +3027,16 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
         if not (mf_end.get("rows") or []):
             d1_m.append("mgmt-frames 未使能")
             missing_deep.append("mgmt_frames")
+    if has_victim and not (meta.get("ap_kickout_logs") or {}).get("available"):
+        d1_m.append("kickout-logs 未返回有效数据（空响应/不支持），不能直接排除历史异常踢出事件")
     if not d1_f:
         if not has_victim:
             d1_s = "UNKNOWN"
             d1_m.append("未指定目标终端 MAC，未核验单终端 L2/L3 关联、黑名单与认证状态。")
         elif is_open_non_radius:
             d1_f.append("L2/L3 关联正常、无黑名单、无异常 Deauth/踢出（非外部RADIUS接入，已自动清洗跳过无关 RADIUS 组）。")
+        elif d1_m:
+            d1_f.append("当前 L2/L3 关联正常、无黑名单、AAA 服务在线（部分历史认证/踢出日志缺失，见缺失项说明）。")
         else:
             d1_f.append("L2/L3 关联正常、无黑名单、无异常 Deauth/踢出，AAA 认证服务正常。")
 
@@ -2631,9 +3048,13 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
     if tv and tv.get("record"):
         rec = tv["record"]
         flags = tv.get("self_signal_flags") or []
+        obs_flags = tv.get("observation_flags") or []
         mcs = rec.get("mcs") or {}
         rx_mcs = rec.get("rx_mcs") or {}
         if flags:
+            vo_d_chk = int(rec.get("wmm_vo_drops") or 0)
+            tx_p_chk = int(rec.get("tx_pkts") or 0)
+            vo_drop_severe = vo_d_chk >= 10 and (tx_p_chk <= 0 or (vo_d_chk / tx_p_chk) >= 0.01 or vo_d_chk >= 100)
             severe = (
                 (rec.get("tx_dropped_after_retry") or 0) >= 3
                 or (rec.get("rx_decrypt_errors") or 0) >= 5
@@ -2642,7 +3063,7 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
                 or (rec.get("retry_rate_pct") is not None and rec["retry_rate_pct"] >= 28.0 and rec.get("retry_sample_sufficient"))
                 or (rec.get("rx_retry_rate_pct") is not None and rec["rx_retry_rate_pct"] >= 30.0 and rec.get("rx_retry_sample_sufficient"))
                 or (rec.get("ps_timeouts") or 0) > 0
-                or (rec.get("wmm_vo_drops") or 0) > 0
+                or vo_drop_severe
                 or (mcs.get("source") == "window_delta" and (mcs.get("total") or 0) >= MIN_RETRY_PKTS and (mcs.get("low_pct") or 0) >= 35.0)
                 or (rx_mcs.get("source") == "window_delta" and (rx_mcs.get("total") or 0) >= MIN_RETRY_PKTS and (rx_mcs.get("low_pct") or 0) >= 40.0)
             )
@@ -2658,6 +3079,10 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
             if (rec.get("ps_timeouts") or 0) > 0:
                 add_rec("P1", "CLIENT_RF", "排查终端省电休眠队列溢出 (PS Queue Timeouts)",
                         "终端处于省电态未及时醒来收取 AP 缓存帧：建议在电脑网卡属性将无线电源管理设为『最高性能』，或核查 SSID DTIM Period / U-APSD 设置。")
+        if obs_flags:
+            # 仅存在低于强证据阈值的观察项（如少量 WMM 丢包计数或健康链路下的链间差值）时，
+            # 仅作信息性提示留痕，不单独将健康维度升级为 WARN/疑似异常！
+            d2_f.extend(obs_flags)
         if not flags:
             mcs_txt = ("，下行主 MCS%s（高阶 %.0f%%，%d 帧）"
                        % (mcs["dominant"], mcs["high_pct"], mcs["total"])) if (
@@ -2896,10 +3321,21 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
             d3_s = "WARN"
             d3_f.append("射频规范风险：2.4GHz 运行在非正交信道 ch%s（非 1/6/11 标准信道），高负载下极易产生邻频 ACI 碰撞。" % pr.get("chan"))
             add_rec("P1", "AIRTIME", "将 2.4GHz 信道规范至 1 / 6 / 11", "检查 ARM/AirMatch 信道列表或第三方邻居干扰迫使跳频。")
-        if (pr.get("vaps_count") or 0) >= 6 and d3_s == "OK":
-            d3_s = "WARN"
-            d3_f.append("SSID 密度偏高：r%s 当前挂载 %d 个 BSSID(VAP)，信标与 Probe 管理帧基础空口税较高（建议 <=4 个）。"
-                        % (rd, pr["vaps_count"]))
+        if (pr.get("vaps_count") or 0) >= 6:
+            busy_v = rv.get("channel_busy_1s_avg")
+            if busy_v is None:
+                busy_v = pr.get("channel_busy_avg_pct")
+            if (busy_v is not None and busy_v >= 25.0) or (pr.get("bcn_pct_avg") is not None and pr["bcn_pct_avg"] >= 15.0):
+                if d3_s == "OK":
+                    d3_s = "WARN"
+                d3_f.append("SSID 密度偏高：r%s 当前挂载 %d 个 BSSID(VAP)，且信道繁忙度 %.1f%%，信标与 Probe 管理帧开销需优化（建议精简至 <=4 个）。"
+                            % (rd, pr["vaps_count"], busy_v or 0.0))
+            elif busy_v is not None:
+                d3_f.append("基线信息：r%s 当前挂载 %d 个 BSSID(VAP)，当前信道繁忙度仅 %.1f%%，暂未形成明显管理帧空口拥塞。"
+                            % (rd, pr["vaps_count"], busy_v))
+            else:
+                d3_f.append("基线信息：r%s 当前挂载 %d 个 BSSID(VAP)（管理帧空口占用率数据不可用）。"
+                            % (rd, pr["vaps_count"]))
 
         if (rv.get("channel_changes") or 0) > 0:
             d3_s = "ISSUE"
@@ -3110,9 +3546,16 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
         elif (noise_d_cnt + inb_d_cnt) > 0 and biz_d_cnt == 0:
             d5_f.append("已自动清洗 %d 条广播/NetBIOS/mDNS 背景噪音 D 与 %d 条外部入向保护拦截，未见终端真实业务被 ACL 阻断。"
                         % (noise_d_cnt, inb_d_cnt))
+        bw_self_f = int(dp.get("bw_policed_self_filtered") or 0)
+        real_bw_cfg = bool((meta.get("role_rights") or {}).get("has_bw_contract"))
         if (dp.get("bw_policed_count") or 0) > 0:
-            d5_s = "WARN" if d5_s == "OK" else d5_s
-            d5_f.append("Datapath 会话表检出 %d 条命中 B (Bandwidth Contract) 实时限速标记的活动流。" % dp["bw_policed_count"])
+            if real_bw_cfg:
+                d5_s = "WARN" if d5_s == "OK" else d5_s
+                d5_f.append("Datapath 会话表检出 %d 条命中 B/Cntr 限速标记的活动流，且 Role 配置存在 Bandwidth Contract，建议核查限速阈值。" % dp["bw_policed_count"])
+            else:
+                d5_f.append("观察项：Datapath 会话表检出 %d 条非零 Cntr/B 标记活动流（当前 Role 未检出 Bandwidth Contract 配置），暂不判定为限速故障。" % dp["bw_policed_count"])
+        elif bw_self_f > 0:
+            d5_f.append("已自动剔除 %d 条采集器自身访问控制器管理面(4343/443/22)的会话标记，未见终端业务流命中限速合约。" % bw_self_f)
 
     if clu.get("failed_vlans"):
         d5_s = "ISSUE"
@@ -3226,54 +3669,101 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
         else:
             d6_m.append("Bridge 本地转发模式流量在接入交换机本地转发，AC 无会话表视野。")
     elif dp.get("available"):
-        unans_c = dp.get("unanswered_count", 0)
-        pers_u = dp.get("persisted_unanswered", 0)
-        dns_u = dp.get("dns_unanswered_count", 0)
+        # 已按运维策略取消上游零回包黑洞自动判定，避免现网后台长连接/瞬态建连产生的噪音误报
         nosyn_c = dp.get("nosyn_count", 0)
         pers_y = dp.get("persisted_nosyn", 0)
 
-        if unans_c > 0:
-            unans_smps = dp.get("unanswered_samples") or []
-            def _is_priv_ip(ip_s):
+        if nosyn_c > 0:
+            # 排除 pkts==0 的反向占位表项；区分 LAN/WAN 方向并结合 session_delta 验证是否实际正常传输
+            ns_samples = dp.get("nosyn_samples") or []
+            active_ns = [x for x in ns_samples if (x.get("pkts") or 0) > 0]
+            def _is_priv_v4(ip_s):
                 s = str(ip_s or "").strip()
                 return (s.startswith("10.") or s.startswith("192.168.")
                         or bool(re.match(r"^172\.(?:1[6-9]|2\d|3[01])\.", s)))
-            all_priv = bool(unans_smps) and all(_is_priv_ip(x.get("dst")) for x in unans_smps)
-            wifi_clean_tail = "，无线空口已排除" if (d2_s != "ISSUE" and d3_s != "ISSUE") else "（注意：无线侧亦存在独立异常，需分别复核）"
-            if pers_u > 0:
-                d6_s = "ISSUE"
-                dns_note = ("（含 %d 条 DNS 53 端口查询零回包！）" % dns_u) if dns_u else ""
-                d6_f.append("强证据上游无回包黑洞：双向五元组配对检出 %d 条终端已连续发包(Fwd>=2)且首末双快照持续 0 回包会话%s%s！"
-                            % (pers_u, dns_note, wifi_clean_tail))
-                if all_priv:
-                    add_rec("P0", "UPSTREAM", "排查内网目标服务器 / 内网 DNS 零回包故障",
-                            "终端报文已到达控制器 UAC 并转发至内网目的地址但持续 0 回包：请核查内网 DNS/目标服务器日志、网关回程路由及内网防火墙策略。")
-                else:
-                    add_rec("P0", "UPSTREAM", "向有线出口 / DNS / 上游防火墙侧排查单通黑洞",
-                            "终端报文已完整穿越无线空口到达控制器 UAC 并转发上游，但对端持续 0 回包：请核查用户网关路由回程、NAT 地址池耗尽、DNS 服务器或出口防火墙策略。")
-            else:
-                d6_s = "WARN"
-                dns_tag = "（含 DNS 53，未跨首末快照持续存在）" if dns_u else "（未跨首末快照持续存在，常见于移动端后台境外连接重传或瞬态建连）"
-                d6_f.append("单快照瞬态未回包：在 %d 条会话中检出 %d 条单向发包未回包流%s，暂不作为上游黑洞定论。"
-                            % (dp.get("total_sessions") or unans_c, unans_c, dns_tag))
-        elif nosyn_c > 0:
+            c_ip_cur = dp.get("ip") or ""
+            lan_in = sum(1 for x in active_ns if c_ip_cur and x.get("dst") == c_ip_cur and _is_priv_v4(x.get("src")))
+            wan_out = sum(1 for x in active_ns if c_ip_cur and x.get("src") == c_ip_cur and not _is_priv_v4(x.get("dst")))
+            wan_in = sum(1 for x in active_ns if c_ip_cur and x.get("dst") == c_ip_cur and not _is_priv_v4(x.get("src")))
+            zone_parts = []
+            if lan_in:
+                zone_parts.append("LAN→终端 %d" % lan_in)
+            if wan_out:
+                zone_parts.append("终端→WAN %d" % wan_out)
+            if wan_in:
+                zone_parts.append("WAN→终端 %d" % wan_in)
+            zone_txt = ("（样本方向: %s）" % " / ".join(zone_parts)) if zone_parts else ""
+            sd_check = dp.get("session_delta") or {}
+            delta_flow_keys = {
+                (str(x.get("src") or ""), str(x.get("dst") or ""), str(x.get("sport") or ""), str(x.get("dport") or ""))
+                for x in (sd_check.get("top_delta_flows") or [])
+                if (x.get("delta_bytes") or 0) > 1024
+            }
+            flowing_ns = sum(
+                1 for x in active_ns
+                if (str(x.get("src") or ""), str(x.get("dst") or ""), str(x.get("sport") or ""), str(x.get("dport") or "")) in delta_flow_keys
+            )
+            # Y(No-SYN) 在无线漫游/休眠唤醒/内网探测/中途建流场景均会出现；无丢包/阻断佐证时仅作观察项，不将上游维度升级为 WARN/疑似异常！
+            zero_y_cnt = int(dp.get("nosyn_zero_placeholder_count") or 0)
+            zero_txt = ("，已剥离 %d 条 0 包 0 字节占位记录" % zero_y_cnt) if zero_y_cnt else ""
+            extra_y = ("（其中 %d 条样本在采样窗内存在持续业务字节增长，属中途建流/漫游延续正常会话）" % flowing_ns) if flowing_ns else ""
             if pers_y > 0 or nosyn_c >= 3:
-                d6_s = "ISSUE"
-                d6_f.append("强证据持续异常会话：datapath session 检出 %d 条 Y(No-SYN) 会话（首末持续命中 %d 条，上游/路径不对称或半开未闭环）！"
-                            % (nosyn_c, pers_y))
-                add_rec("P1", "UPSTREAM", "排查上游路由非对称或 TCP 会话半开超时",
-                        "控制器持续观测到无握手 Y 标志会话：核查核心交换机/防火墙是否存在来回路径不一致或对端未响应。")
+                d6_f.append("观察项：datapath session 检出 %d 条非零 Y(No-SYN) TCP 会话（去重五元组，持续命中 %d 条%s）%s%s；无丢包/阻断佐证，仅凭 Y 标志不能定论路径不对称。"
+                            % (nosyn_c, pers_y, zero_txt, zone_txt, extra_y))
             else:
-                d6_s = "WARN"
-                d6_f.append("疑似上游/连接异常：单次快照检出 %d 条 Y(No-SYN) 会话，需复核是否为正常休眠旧连接唤醒或上游丢包。" % nosyn_c)
+                d6_f.append("观察项：单次快照检出 %d 条非零 Y(No-SYN) TCP 会话%s%s%s，暂不作为上游异常定论。"
+                            % (nosyn_c, zero_txt, zone_txt, extra_y))
         elif dp.get("total_sessions", 0) > 0:
-            d6_f.append("已核验 %d 条双向活跃会话，正反向收发闭环正常，未见上游黑洞。" % dp["total_sessions"])
+            d6_f.append("已核验 %d 次 datapath 快照（峰值 %d 条会话），未见持续 Y(No-SYN) 异常（已取消零回包黑洞判定以消除噪音）。"
+                        % (dp.get("snapshots", 1), dp["total_sessions"]))
         else:
             d6_s = "UNKNOWN"
             d6_m.append("未捕获到活跃 datapath 会话（采样瞬间无活跃业务流），无法作会话级上游定界。")
+        sd = dp.get("session_delta") or {}
+        if sd.get("available"):
+            dl_mb = (sd.get("delta_dl_bytes") or 0) / (1024.0 * 1024.0)
+            ul_mb = (sd.get("delta_ul_bytes") or 0) / (1024.0 * 1024.0)
+            top_f = (sd.get("top_delta_flows") or [None])[0]
+            top_desc = ""
+            if top_f:
+                t_mb = (top_f.get("delta_bytes") or 0) / (1024.0 * 1024.0)
+                top_desc = "；Top流 %s:%s->%s:%s (%s %.2fMB / %.2fMbps)" % (
+                    top_f.get("src"), top_f.get("sport"), top_f.get("dst"), top_f.get("dport"),
+                    "下行" if top_f.get("dir") == "dl" else ("上行" if top_f.get("dir") == "ul" else "其他"),
+                    t_mb, top_f.get("rate_mbps") or 0.0)
+            if sd.get("heavy_download") or sd.get("heavy_upload"):
+                if d6_s == "OK":
+                    d6_s = "WARN"
+                tag = "大流量下载" if sd.get("heavy_download") else "大流量上传"
+                if sd.get("heavy_download") and sd.get("heavy_upload"):
+                    tag = "双向大流量"
+                d6_f.append("会话增量检出%s（窗口 %.1fs）：下行 %.2fMB (%.2fMbps) / 上行 %.2fMB (%.2fMbps)，活跃增量流 %d 条（新增 %d 条）%s，可能占用同射频空口并影响其他终端。"
+                            % (tag, sd.get("window_s") or 0.0, dl_mb, sd.get("delta_dl_mbps") or 0.0,
+                               ul_mb, sd.get("delta_ul_mbps") or 0.0,
+                               sd.get("active_delta_flows") or 0, sd.get("new_flows") or 0, top_desc))
+            elif (sd.get("active_delta_flows") or 0) > 0:
+                d6_f.append("会话增量（窗口 %.1fs）：下行 %.2fMB (%.2fMbps) / 上行 %.2fMB (%.2fMbps)，活跃增量流 %d 条（新增 %d 条）%s。"
+                            % (sd.get("window_s") or 0.0, dl_mb, sd.get("delta_dl_mbps") or 0.0,
+                               ul_mb, sd.get("delta_ul_mbps") or 0.0,
+                               sd.get("active_delta_flows") or 0, sd.get("new_flows") or 0, top_desc))
     else:
         d6_s = "UNKNOWN"
         d6_m.append("未获取到终端 datapath session（无有效 IPv4 或命令受限）。")
+
+    gd = o.get("global_datapath_top") or {}
+    if gd.get("available") and gd.get("top_clients"):
+        top_c = gd["top_clients"][0]
+        top_mb = (top_c.get("total_bytes") or 0) / (1024.0 * 1024.0)
+        tag_list = []
+        if top_c.get("is_target"):
+            tag_list.append("目标终端")
+        elif top_c.get("same_ap"):
+            tag_list.append("同AP终端")
+        label = "%s%s" % (top_c.get("ip"), (" (%s)" % (top_c.get("hostname") or top_c.get("mac"))) if (top_c.get("hostname") or top_c.get("mac")) else "")
+        d6_f.append("全局 datapath 会话高流量扫描（%d 次采样 / %.1fs，发现 %d 个活跃客户端）：Top1 %s%s 合计 %.2fMB (均 %.2fMbps / 峰 %.2fMbps，占比 %s%%)。"
+                    % (gd.get("snapshots", 0), gd.get("window_s", 0.0), gd.get("total_clients_seen", 0),
+                       label, ("[" + ",".join(tag_list) + "]") if tag_list else "",
+                       top_mb, top_c.get("avg_total_mbps", 0.0), top_c.get("peak_total_mbps", 0.0), top_c.get("share_pct", 0.0)))
 
     if pp.get("available") and not pp.get("disabled") and pp.get("ac"):
         acs = pp["ac"]
@@ -3388,19 +3878,28 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
             else:
                 causal_chain = "信道空口占用/瞬态竞争(%s) → 挤占 CSMA/CA 发送窗口 → 继发无线排队延迟与 RTT 尖峰（终端重传率正常）" % desc_txt
     elif d2_s == "ISSUE":
-        primary, headline, conf = "CLIENT_RF", d2_f[0], "HIGH"
+        tv_sig_cnt = len((tv or {}).get("self_signal_flags") or [])
+        conf = "HIGH" if (tv_sig_cnt >= 2 and d6_s != "ISSUE" and unknown_cnt <= 1) else "MEDIUM"
+        primary, headline = "CLIENT_RF", d2_f[0]
     elif d6_s == "ISSUE":
-        primary, headline, conf = "UPSTREAM", d6_f[0], "HIGH"
+        conf = "HIGH" if (d2_s != "ISSUE" and d3_s != "ISSUE" and unknown_cnt <= 1) else "MEDIUM"
+        primary, headline = "UPSTREAM", d6_f[0]
     elif any(x["status"] == "WARN" for x in dims.values()):
         wk, wv = next((k, v) for k, v in dims.items() if v["status"] == "WARN")
         primary = dim_to_layer.get(wk, "CLIENT_RF")
         _warn_f = next(
             (f for f in (wv.get("findings") or [])
-             if not re.search(r"无新增丢包或分片|协商正常|统计无丢包|关联正常|锚点映射正常", f)),
+             if not re.search(r"无新增丢包或分片|协商正常|统计无丢包|关联正常|锚点映射正常|基线信息", f)),
             (wv.get("findings") or ["见下方各维度详情"])[-1],
         )
-        headline = "%s疑似异常：%s" % (wv["name"], _warn_f)
-        conf = "MEDIUM"
+        if "观察项" in str(_warn_f) or "候选" in str(_warn_f):
+            # 仅有观察项/候选异常而无强证据 ISSUE 时，不强制选定主故障域，避免误导排障方向
+            primary = "NO_CONFIRMED_ROOT_CAUSE"
+            headline = "未发现明确根因（%s存在待验证观察项）：%s" % (wv["name"], _warn_f)
+            conf = "LOW"
+        else:
+            headline = "%s疑似异常：%s" % (wv["name"], _warn_f)
+            conf = "MEDIUM"
     elif unknown_cnt >= 4 or (d1_s == "UNKNOWN" and d3_s == "UNKNOWN"):
         primary, headline, conf = "INSUFFICIENT_DATA", "核心维度证据缺失（%d/6 维缺失），无法给出排除结论" % unknown_cnt, "LOW"
     elif unknown_cnt >= 2:
@@ -3408,7 +3907,7 @@ def _build_diagnosis_6d(o, is_offline_baseline=False):
         headline = "已采集核心无线维未见异常，但另有 %d/6 维证据缺失，请结合上游/缺失维复核" % unknown_cnt
         conf = "MEDIUM"
     else:
-        primary, headline, conf = "CLEAN", "无线 6 维实证均未见异常，无线侧已排除，请向广域网出口/对端游戏与应用服务器定界", "HIGH"
+        primary, headline, conf = "CLEAN", "无线 6 维在当前采样窗口均未见明显异常，请结合实际业务侧与广域网出口/应用服务器复核", "HIGH"
 
     # 统一置信度收敛：主维度判 ISSUE 时，若仍有 >=2 个维度缺失证据，降为 MEDIUM 并在 headline 明示
     if primary not in ("CLEAN", "INSUFFICIENT_DATA") and unknown_cnt >= 2 and conf == "HIGH":
@@ -3617,7 +4116,7 @@ def analyze_offline(offline_data, locate_data=None):
 
 
 def render(o, verbose=True):
-    L = ["=" * 80, "Aruba AOS8 全栈 6 维专家级无线因果归因报告 (v4.1.0)", "=" * 80]
+    L = ["=" * 80, "Aruba AOS8 全栈 6 维专家级无线因果归因报告 (v4.1.5)", "=" * 80]
     m = o.get("meta") or {}
     L.append("AAC : %s:%s  |  UAC: %s  |  AP: %s  |  采样: %d 轮 (%.1fs)" % (
         m.get("host"), m.get("port"), m.get("user_host") or m.get("host"),

@@ -206,11 +206,71 @@ class Result(object):
             self.elapsed_ms)
 
 
+class RawShowRecorder(object):
+    """线程安全的只读 show 命令原始响应落盘记录器：
+    将每次执行的完整 JSON 响应写入 <raw_dir>/NNNN_<host>_<cmd>.json，
+    并在 <raw_dir>/index.jsonl 中追加完整索引（含 ok/empty/error/blocked）。"""
+
+    def __init__(self, raw_dir):
+        import threading
+        self.raw_dir = raw_dir
+        self._lock = threading.Lock()
+        self._seq = 0
+        self.count = 0
+        os.makedirs(self.raw_dir, exist_ok=True)
+        self.index_path = os.path.join(self.raw_dir, "index.jsonl")
+
+    @staticmethod
+    def _safe_slug(text, max_len=80):
+        s = re.sub(r"[^A-Za-z0-9._-]+", "_", str(text or "").strip())
+        s = re.sub(r"_+", "_", s).strip("._-")
+        if not s:
+            s = "cmd"
+        return s[:max_len]
+
+    def record(self, host, command, res=None, status="ok", note="", elapsed_ms=None):
+        with self._lock:
+            self._seq += 1
+            seq = self._seq
+            fname = None
+            n_bytes = len(res.raw_bytes) if (res is not None and getattr(res, "raw_bytes", None) is not None) else 0
+            ms = round(float(res.elapsed_ms if (res is not None and elapsed_ms is None) else (elapsed_ms or 0.0)), 1)
+            if res is not None:
+                fname = "%04d_%s_%s.json" % (
+                    seq,
+                    self._safe_slug(host, 32),
+                    self._safe_slug(command, 80),
+                )
+                fpath = os.path.join(self.raw_dir, fname)
+                save_raw(fpath, res, extra=[
+                    "host: %s" % host,
+                    "seq: %d" % seq,
+                    "status: %s" % status,
+                ])
+            entry = {
+                "seq": seq,
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "host": host,
+                "cmd": command,
+                "status": status,
+                "bytes": n_bytes,
+                "elapsed_ms": ms,
+                "file": fname,
+                "note": note or "",
+            }
+            with open(self.index_path, "a", encoding="utf-8") as idx_f:
+                idx_f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            self.count = seq
+            return fname
+
+
 class ArubaClient(object):
     def __init__(self, host, username, password, port=None, timeout=30,
-                 use_csrf=None, candidates=DEFAULT_PORTS, verify_tls=False):
+                 use_csrf=None, candidates=DEFAULT_PORTS, verify_tls=False,
+                 raw_recorder=None):
         """use_csrf: None=auto(先带 CSRF, 失败降级), True=强制, False=不带;
-        verify_tls: 默认 False(兼容企业内网自签名 AC 证书), True 时启用严格证书校验。"""
+        verify_tls: 默认 False(兼容企业内网自签名 AC 证书), True 时启用严格证书校验;
+        raw_recorder: 可选 RawShowRecorder 实例，自动保存每次 show 命令原始响应。"""
         self.host = host
         self.username = username
         self.password = password
@@ -223,6 +283,7 @@ class ArubaClient(object):
         self.cookie = None
         self.use_csrf = use_csrf
         self.audit_log = []
+        self.raw_recorder = raw_recorder
         self._build_opener()
 
     def __enter__(self):
@@ -375,6 +436,15 @@ class ArubaClient(object):
             "cmd": command, "status": "skipped", "elapsed_ms": 0.0, "note": reason,
         })
 
+    def _record_raw(self, command, res=None, status="ok", note="", elapsed_ms=None):
+        if self.raw_recorder is None:
+            return
+        try:
+            self.raw_recorder.record(self.host, command, res=res, status=status,
+                                     note=note, elapsed_ms=elapsed_ms)
+        except Exception:
+            pass
+
     def run(self, command):
         try:
             command = validate_readonly_cmd(command)
@@ -384,6 +454,8 @@ class ArubaClient(object):
                 "cmd": str(command)[:120], "status": "blocked", "elapsed_ms": 0.0,
                 "note": str(e)[:120],
             })
+            self._record_raw(str(command)[:120], res=None, status="blocked",
+                             note=str(e)[:200], elapsed_ms=0.0)
             raise
         if not self.token:
             raise ArubaError("尚未 login")
@@ -403,20 +475,25 @@ class ArubaClient(object):
                 "cmd": command, "status": "ok", "elapsed_ms": round(r.elapsed_ms, 1),
                 "tables": {k: len(v) for k, v in r.tables.items()},
             })
+            self._record_raw(command, res=r, status="ok", elapsed_ms=r.elapsed_ms)
             return r
         except EmptyResponse:
+            ms = round((time.time() - t0) * 1000, 1)
             self.audit_log.append({
                 "ts": time.strftime("%H:%M:%S"), "host": self.host, "port": self.port,
-                "cmd": command, "status": "empty", "elapsed_ms": round((time.time() - t0) * 1000, 1),
+                "cmd": command, "status": "empty", "elapsed_ms": ms,
                 "note": "0 字节响应",
             })
+            self._record_raw(command, res=None, status="empty", note="0 字节响应", elapsed_ms=ms)
             raise
         except Exception as e:
+            ms = round((time.time() - t0) * 1000, 1)
             self.audit_log.append({
                 "ts": time.strftime("%H:%M:%S"), "host": self.host, "port": self.port,
-                "cmd": command, "status": "error", "elapsed_ms": round((time.time() - t0) * 1000, 1),
+                "cmd": command, "status": "error", "elapsed_ms": ms,
                 "note": str(e)[:120],
             })
+            self._record_raw(command, res=None, status="error", note=str(e)[:200], elapsed_ms=ms)
             raise
 
     def clear_secret(self):

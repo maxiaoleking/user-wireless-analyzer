@@ -301,8 +301,8 @@ class DiagnosisAndPhysicsTests(unittest.TestCase):
         run["snaps"][1]["radios"]["0"]["kv"]["Ch Busy perct @ beacon intvl"] = "10 12 73 53 11"
         o = _analyze_obj(run)
         diag = o["diagnosis"]
-        self.assertEqual(diag["primary_layer"], "UPSTREAM")
-        self.assertEqual(diag["layers"]["upstream_net"]["status"], "ISSUE")
+        # 已取消上游零回包黑洞判定，射频侧仅 WARN 抖动/微突发
+        self.assertEqual(diag["layers"]["upstream_net"]["status"], "OK")
         self.assertEqual(diag["layers"]["client_rf"]["status"], "WARN")
         self.assertEqual(diag["layers"]["airtime_rf"]["status"], "WARN")
         self.assertIn("MICROBURST", " ".join(diag["layers"]["airtime_rf"]["findings"]))
@@ -424,11 +424,10 @@ class DiagnosisAndPhysicsTests(unittest.TestCase):
         prc = o["ping_round_correlation"]
         self.assertTrue(prc["ps_correlated"])
         self.assertTrue(prc["mb_anti_correlated"])
-        # CLIENT_RF 降为 WARN（省电阶跃嫌疑），AIRTIME 反证为 OK，UPSTREAM 单快照 DNS 降为 WARN -> 彻底消除互斥双 P0！
+        # CLIENT_RF 降为 WARN（省电阶跃嫌疑），AIRTIME 反证为 OK，UPSTREAM 取消零回包黑洞噪音后为 OK
         self.assertEqual(o["diagnosis"]["layers"]["client_rf"]["status"], "WARN")
         self.assertEqual(o["diagnosis"]["layers"]["airtime_rf"]["status"], "OK")
-        self.assertEqual(o["diagnosis"]["layers"]["upstream_net"]["status"], "WARN")
-        self.assertEqual(o["diagnosis"]["confidence"], "MEDIUM")
+        self.assertEqual(o["diagnosis"]["layers"]["upstream_net"]["status"], "OK")
         self.assertIn("时间轴交叉验证", " ".join(o["diagnosis"]["layers"]["client_rf"]["findings"]))
         self.assertIn("反证微突发", " ".join(o["diagnosis"]["layers"]["airtime_rf"]["findings"]))
 
@@ -480,13 +479,13 @@ class DiagnosisAndPhysicsTests(unittest.TestCase):
         dp.update(available=True, host="192.0.2.11", ip="192.0.2.50")
         self.assertEqual(dp["unanswered_count"], 1)
         self.assertEqual(dp["dns_unanswered_count"], 1)
+        # 已按策略取消上游零回包黑洞自动判定，避免噪音误报
         o = _analyze_obj(_make_base_run(dp_start=dp, dp_end=dp))
-        self.assertEqual(o["diagnosis"]["layers"]["upstream_net"]["status"], "ISSUE")
-        self.assertEqual(o["diagnosis"]["primary_layer"], "UPSTREAM")
-        self.assertIn("DNS 53", o["diagnosis"]["headline"])
+        self.assertEqual(o["diagnosis"]["layers"]["upstream_net"]["status"], "OK")
+        self.assertNotIn("强证据上游无回包黑洞", " ".join(o["diagnosis"]["layers"]["upstream_net"]["findings"]))
 
     def test_datapath_single_vs_persisted_and_warn_layer_mapping(self):
-        sample_y = [{"src": "192.0.2.50", "dst": "203.0.113.9", "prot": "6", "dport": "443", "flags": "FYC"}]
+        sample_y = [{"src": "192.0.2.50", "dst": "203.0.113.9", "prot": "6", "dport": "443", "pkts": 3, "bytes": 180, "flags": "FYC"}]
         o1 = _analyze_obj(_make_base_run(
             dp_start={"available": True, "host": "192.0.2.10", "ip": "192.0.2.50",
                       "total_sessions": 10, "deny_count": 0, "deny_samples": [],
@@ -495,8 +494,10 @@ class DiagnosisAndPhysicsTests(unittest.TestCase):
                     "total_sessions": 10, "deny_count": 0, "deny_samples": [],
                     "nosyn_count": 0, "nosyn_samples": []},
         ))
-        self.assertEqual(o1["diagnosis"]["layers"]["upstream_net"]["status"], "WARN")
-        self.assertEqual(o1["diagnosis"]["primary_layer"], "UPSTREAM")
+        # Y(No-SYN) 无丢包/阻断佐证时仅作观察项，不将上游维度升级为 WARN/疑似异常
+        self.assertEqual(o1["datapath_summary"]["nosyn_count"], 1)
+        self.assertEqual(o1["diagnosis"]["layers"]["upstream_net"]["status"], "OK")
+        self.assertEqual(o1["diagnosis"]["primary_layer"], "CLEAN")
 
         o2 = _analyze_obj(_make_base_run(
             dp_start={"available": True, "host": "192.0.2.10", "ip": "192.0.2.50",
@@ -507,8 +508,8 @@ class DiagnosisAndPhysicsTests(unittest.TestCase):
                     "nosyn_count": 1, "nosyn_samples": sample_y},
         ))
         self.assertEqual(o2["datapath_summary"]["persisted_nosyn"], 1)
-        self.assertEqual(o2["diagnosis"]["layers"]["upstream_net"]["status"], "ISSUE")
-        self.assertEqual(o2["diagnosis"]["primary_layer"], "UPSTREAM")
+        self.assertEqual(o2["diagnosis"]["layers"]["upstream_net"]["status"], "OK")
+        self.assertEqual(o2["diagnosis"]["primary_layer"], "CLEAN")
 
     def test_causal_precedence_captive_portal_and_sticky_client(self):
         """因果链测试 1: 终端在 logon 门户角色且触发会话 D 拦截 -> 根因在 ACCESS 门户未登录，而非防火墙配错！"""
@@ -536,10 +537,10 @@ class DiagnosisAndPhysicsTests(unittest.TestCase):
         self.assertEqual(analyze.chan_set_5g(165, "E", 80), {165, 169, 173, 177})
         self.assertEqual(analyze.chan_set_5g(144, "E", 80), {132, 136, 140, 144})
 
-        # 本 AP 在 40E (36,40,44,48, 主=40)，强邻居在 44E (主=44 落在本 AP 副信道!) + Busy 32% -> OBSS_PRI_SEC_ACI!
+        # 本 AP 在 40E/80MHz (36,40,44,48, 主=40)，强邻居在 44+/40MHz (44,48 部分重叠且主=44 落在本 AP 副信道!) + Busy 32% -> OBSS_PRI_SEC_ACI!
         mon = [
             {"bssid": "00:aa:bb:cc:dd:10", "self": False, "essid": "lab-neighbor", "ap_type": "AP",
-             "band": "5GHz", "chan_raw": "44E", "chan": 44, "chan_offset": "E", "width": "80MHz",
+             "band": "5GHz", "chan_raw": "44+", "chan": 44, "chan_offset": "+", "width": "40MHz",
              "ht": "HE", "nstas": 8, "curr_rssi": 62, "curr_snr": 31, "rssi_age_s": 5},
         ]
         o_aci = _analyze_obj(_make_base_run(chan="40E", cb=32, monitor_rows=mon))
@@ -1301,8 +1302,8 @@ class DiagnosisAndPhysicsTests(unittest.TestCase):
         run["snaps"][1]["radios"]["0"]["kv"]["Ch Busy perct @ beacon intvl"] = "10 12 73 53 11"
         o = _analyze_obj(run)
         diag = o["diagnosis"]
-        self.assertEqual(diag["primary_layer"], "UPSTREAM")
-        self.assertEqual(diag["layers"]["upstream_net"]["status"], "ISSUE")
+        # 已取消上游零回包黑洞判定，射频侧仅 WARN 抖动/微突发
+        self.assertEqual(diag["layers"]["upstream_net"]["status"], "OK")
         self.assertEqual(diag["layers"]["client_rf"]["status"], "WARN")
         self.assertEqual(diag["layers"]["airtime_rf"]["status"], "WARN")
         self.assertIn("MICROBURST", " ".join(diag["layers"]["airtime_rf"]["findings"]))
@@ -1424,11 +1425,10 @@ class DiagnosisAndPhysicsTests(unittest.TestCase):
         prc = o["ping_round_correlation"]
         self.assertTrue(prc["ps_correlated"])
         self.assertTrue(prc["mb_anti_correlated"])
-        # CLIENT_RF 降为 WARN（省电阶跃嫌疑），AIRTIME 反证为 OK，UPSTREAM 单快照 DNS 降为 WARN -> 彻底消除互斥双 P0！
+        # CLIENT_RF 降为 WARN（省电阶跃嫌疑），AIRTIME 反证为 OK，UPSTREAM 取消零回包黑洞噪音后为 OK
         self.assertEqual(o["diagnosis"]["layers"]["client_rf"]["status"], "WARN")
         self.assertEqual(o["diagnosis"]["layers"]["airtime_rf"]["status"], "OK")
-        self.assertEqual(o["diagnosis"]["layers"]["upstream_net"]["status"], "WARN")
-        self.assertEqual(o["diagnosis"]["confidence"], "MEDIUM")
+        self.assertEqual(o["diagnosis"]["layers"]["upstream_net"]["status"], "OK")
         self.assertIn("时间轴交叉验证", " ".join(o["diagnosis"]["layers"]["client_rf"]["findings"]))
         self.assertIn("反证微突发", " ".join(o["diagnosis"]["layers"]["airtime_rf"]["findings"]))
 
@@ -1523,8 +1523,8 @@ class DiagnosisAndPhysicsTests(unittest.TestCase):
         rf_txt = " ".join(layers["client_rf"]["findings"] + layers["client_rf"]["missing"])
         self.assertIn("6 Mbps", rf_txt)
         self.assertIn("低 18 dB", rf_txt)
-        # 单快照 Google SYN 仅 WARN，不报 ISSUE；且禁 Ping 不报有线丢包
-        self.assertEqual(layers["upstream_net"]["status"], "WARN")
+        # 取消上游零回包黑洞噪音后为 OK；且禁 Ping 不报有线丢包
+        self.assertEqual(layers["upstream_net"]["status"], "OK")
         self.assertNotIn("Nonems", " ".join(layers["upstream_net"]["findings"]))
         # HTML/Excel 报告不含 Nonems 且不渲染无效 Ping 卡片
         with tempfile.TemporaryDirectory() as td:
@@ -1769,6 +1769,187 @@ RRM capability = 0x0
         self.assertEqual(b2["cluster_count"], 3)
         self.assertEqual(len(b2["checks"]), 5)
         fake_cli.logout.assert_called_once()
+
+    def test_ap_eth_unknown_speed_half_duplex_not_false_positive(self):
+        """复现 AOS 8.10 eth0=1000/Full (RUNNING) + eth1..4=Unknown/Half (未连接) 绝不误报有线口降速。"""
+        class FakeClient(object):
+            host = "192.0.2.10"
+            def run(self, cmd):
+                if "gre-tun-stats" in cmd:
+                    return aruba_ro.Result(cmd, b"{}", {"AP GRE Tunnel": []}, 1.0)
+                obj = {
+                    "Ethernet Duplex/Speed Settings": [
+                        {"Iface": "eth0", "Speed (Mbps)": "1000", "Duplex": "Full", "Autoneg": "on"},
+                        {"Iface": "eth1", "Speed (Mbps)": "Unknown", "Duplex": "Half", "Autoneg": "on"},
+                        {"Iface": "eth2", "Speed (Mbps)": "Unknown", "Duplex": "Half", "Autoneg": "on"},
+                        {"Iface": "eth3", "Speed (Mbps)": "Unknown", "Duplex": "Half", "Autoneg": "on"},
+                        {"Iface": "eth4", "Speed (Mbps)": "Unknown", "Duplex": "Half", "Autoneg": "on"},
+                    ],
+                    "ifconfig output for eth0": [
+                        {"eth0": "UP BROADCAST RUNNING SLAVE MULTICAST MTU:1500 Metric:1"}
+                    ],
+                    "ifconfig output for eth1": [
+                        {"eth1": "UP BROADCAST PROMISC MULTICAST MTU:1500 Metric:1"}
+                    ],
+                    "_data": [],
+                }
+                return aruba_ro.Result(cmd, b"{}", obj, 1.0)
+
+        gs = collect.probe_ap_gre_and_system(FakeClient(), "ap-test-01")
+        syss = gs["system"]
+        self.assertFalse(syss["low_eth_speed"])
+        self.assertEqual(syss["eth_iface"], "eth0")
+        self.assertEqual(syss["eth_speed_mbps"], 1000)
+        self.assertEqual(syss["eth_duplex"], "Full")
+        self.assertEqual(len(syss["eth_ports"]), 5)
+
+        run = _make_base_run(gre_start=gs)
+        o = _analyze_obj(run)
+        ap_layer = o["diagnosis"]["layers"]["ap_tunnel"]
+        self.assertNotEqual(ap_layer["status"], "ISSUE")
+        self.assertNotIn("强证据有线口降速", " ".join(ap_layer["findings"]))
+
+    def test_datapath_session_delta_heavy_download_and_reset_guard(self):
+        """验证首末 datapath session 五元组增量分析：大下载检出、新增流、以及计数器回退防护。"""
+        start_rows = [
+            {"Source IP": "198.51.100.10", "Destination IP": "192.0.2.50", "Prot": "6",
+             "SPort": "443", "DPort": "50001", "Pkts": "1000", "Bytes": "1000000", "Flags": "F"},
+            {"Source IP": "192.0.2.50", "Destination IP": "198.51.100.10", "Prot": "6",
+             "SPort": "50001", "DPort": "443", "Pkts": "500", "Bytes": "50000", "Flags": "FC"},
+            {"Source IP": "198.51.100.20", "Destination IP": "192.0.2.50", "Prot": "6",
+             "SPort": "443", "DPort": "50002", "Pkts": "500", "Bytes": "500000", "Flags": "F"},
+        ]
+        end_rows = [
+            # 下行持续大流量：10秒内增加 20MB (~16Mbps)
+            {"Source IP": "198.51.100.10", "Destination IP": "192.0.2.50", "Prot": "6",
+             "SPort": "443", "DPort": "50001", "Pkts": "15000", "Bytes": str(1000000 + 20 * 1024 * 1024), "Flags": "F"},
+            # 上行 ACK 小流量
+            {"Source IP": "192.0.2.50", "Destination IP": "198.51.100.10", "Prot": "6",
+             "SPort": "50001", "DPort": "443", "Pkts": "4000", "Bytes": "250000", "Flags": "FC"},
+            # 计数器回退（会话重建），应跳过不产生负增量
+            {"Source IP": "198.51.100.20", "Destination IP": "192.0.2.50", "Prot": "6",
+             "SPort": "443", "DPort": "50002", "Pkts": "10", "Bytes": "1000", "Flags": "F"},
+            # 新增下行流
+            {"Source IP": "203.0.113.5", "Destination IP": "192.0.2.50", "Prot": "17",
+             "SPort": "443", "DPort": "50003", "Pkts": "200", "Bytes": "200000", "Flags": "FI"},
+        ]
+        dp_s = {"host": "192.0.2.10", "ip": "192.0.2.50", "ts": 1000.0, "available": True}
+        dp_s.update(collect.classify_datapath_rows(start_rows, "192.0.2.50"))
+        dp_e = {"host": "192.0.2.10", "ip": "192.0.2.50", "ts": 1010.0, "available": True}
+        dp_e.update(collect.classify_datapath_rows(end_rows, "192.0.2.50"))
+
+        meta = {
+            "client_evidence_start": {"ts": 1000.0, "commands": {"datapath_sessions": dp_s}},
+            "client_evidence_end": {"ts": 1010.0, "commands": {"datapath_sessions": dp_e}},
+        }
+        merged = analyze._merge_datapath_sessions(meta)
+        sd = merged["session_delta"]
+        self.assertTrue(sd["available"])
+        self.assertTrue(sd["heavy_download"])
+        self.assertFalse(sd["heavy_upload"])
+        self.assertEqual(sd["matched_flows"], 2)
+        self.assertEqual(sd["new_flows"], 1)
+        self.assertEqual(sd["reset_flows"], 1)
+        self.assertGreater(sd["delta_dl_mbps"], 15.0)
+        self.assertEqual(sd["top_delta_flows"][0]["src"], "198.51.100.10")
+        self.assertEqual(sd["top_delta_flows"][0]["dir"], "dl")
+
+    def test_raw_show_recorder_persists_complete_outputs_and_index(self):
+        """验证 RawShowRecorder 自动保存每次 show 原始 JSON 及 index.jsonl。"""
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            rec = aruba_ro.RawShowRecorder(td)
+            cli = aruba_ro.ArubaClient("192.0.2.10", "admin", "pw", port=4343, raw_recorder=rec)
+            cli.token = "tok"
+            sample_obj = {"Active AP Table": [{"Name": "ap1"}], "_data": ["line1"]}
+            raw_b = json.dumps(sample_obj).encode("utf-8")
+            with mock.patch.object(cli, "_exec_with_csrf_policy",
+                                   return_value=aruba_ro.Result("show ap active", raw_b, sample_obj, 12.3)):
+                cli.run("show ap active")
+            with mock.patch.object(cli, "_exec_with_csrf_policy",
+                                   side_effect=aruba_ro.EmptyResponse("0 bytes")):
+                with self.assertRaises(aruba_ro.EmptyResponse):
+                    cli.run("show ap radar-logs")
+            with self.assertRaises(aruba_ro.ArubaError):
+                cli.run("conf t")
+
+            idx_lines = [json.loads(ln) for ln in open(os.path.join(td, "index.jsonl"), encoding="utf-8")]
+            self.assertEqual(len(idx_lines), 3)
+            self.assertEqual([x["status"] for x in idx_lines], ["ok", "empty", "blocked"])
+            saved_p = os.path.join(td, idx_lines[0]["file"])
+            self.assertTrue(os.path.exists(saved_p))
+            body = open(saved_p, encoding="utf-8").read()
+            self.assertIn("# cmd: show ap active", body)
+            self.assertIn("# host: 192.0.2.10", body)
+            self.assertIn('"Active AP Table"', body)
+
+    def test_global_datapath_top_clients_incremental(self):
+        """验证全局 show datapath session 多轮增量聚合与高流量客户端识别。"""
+        base_ts = 2000.0
+        # 5 次快照，每次间隔 5s，模拟 client_a 大流量下载，client_b 小流量上传
+        samples = []
+        for i in range(5):
+            samples.append({
+                "available": True,
+                "ts": base_ts + i * 5.0,
+                "total_sessions": 3,
+                "flows": [
+                    ["198.51.100.1", "192.0.2.60", "6", "443", "51000", 100 + i * 1000, 100000 + i * 8 * 1024 * 1024, "F", "tunnel 31"],
+                    ["192.0.2.50", "203.0.113.9", "6", "52000", "443", 50 + i * 100, 50000 + i * 200000, "FC", "tunnel 31"],
+                ],
+            })
+        meta = {
+            "ap": "ap-test",
+            "victim_mac": "aa:bb:cc:dd:ee:01",
+            "client_context": {"ip": "192.0.2.50"},
+            "global_user_map": {
+                "192.0.2.60": {"mac": "aa:bb:cc:11:22:33", "hostname": "heavy-pc", "ap_name": "ap-test", "essid": "Corp"},
+                "192.0.2.50": {"mac": "aa:bb:cc:dd:ee:01", "hostname": "target-mac", "ap_name": "ap-test", "essid": "Corp"},
+            },
+            "global_datapath_samples": samples,
+        }
+        gd = analyze._analyze_global_datapath(meta)
+        self.assertTrue(gd["available"])
+        self.assertEqual(gd["snapshots"], 5)
+        self.assertEqual(gd["intervals"], 4)
+        self.assertEqual(gd["window_s"], 20.0)
+        self.assertEqual(gd["top_clients"][0]["ip"], "192.0.2.60")
+        self.assertTrue(gd["top_clients"][0]["high_traffic"])
+        self.assertTrue(gd["top_clients"][0]["same_ap"])
+        self.assertGreater(gd["top_clients"][0]["avg_dl_mbps"], 12.0)
+        self.assertEqual(gd["top_clients"][1]["ip"], "192.0.2.50")
+        self.assertTrue(gd["top_clients"][1]["is_target"])
+
+    def test_v412_no_confirmed_root_cause_cci_diff_primary_and_roam_mirror_dedup(self):
+        """v4.1.2 回归：NO_CONFIRMED_ROOT_CAUSE 状态、149E/153E 80MHz 同信道块 CCI、以及漫游镜像去重。"""
+        # 1) 状态徽标不把短窗 OK 标为绝对“已排除”
+        self.assertEqual(analyze._status_badge("OK"), "未见异常")
+        # 2) 149E/80MHz 与 153E/80MHz 占用同一 [149,153,157,161] 信道块 -> CCI 而非 ACI
+        meta_obss = {
+            "ap_info": {"radios": [{"radio": 0, "band": "5GHz", "chan": 149, "chan_raw": "149E", "chan_offset": "E", "width": "80MHz"}]},
+            "monitor_ap_list": {"rows": [
+                {"bssid": "aa:bb:cc:dd:ee:10", "band": "5GHz", "chan": 153, "chan_raw": "153E", "chan_offset": "E", "width": "80MHz", "essid": "nbr", "ap_type": "interfering", "curr_rssi": 72, "self": False},
+            ]},
+        }
+        cr = analyze._cochannel_band(meta_obss, {"0": {"band": "5GHz", "chan": "149E", "width": "80MHz"}}, band="5GHz")
+        self.assertEqual(len(cr["radios"]["0"]["neighbors"]), 1)
+        nb = cr["radios"]["0"]["neighbors"][0]
+        self.assertEqual(nb["overlap_kind"], "cochannel_diff_primary")
+        self.assertFalse(nb["pri_sec_collision"])
+        # 3) 漫游同秒正反向镜像记录合并为 1 条
+        ce = {
+            "start": {
+                "trail": {
+                    "mobility": [
+                        {"ts": "Dec 24 18:18:26", "epoch": 100.0, "ap": "ap-a", "bssid": "aa:aa:aa:aa:aa:01", "band": "5GHz", "chan": "149"},
+                        {"ts": "Dec 24 18:18:26", "epoch": 100.0, "ap": "ap-b", "bssid": "bb:bb:bb:bb:bb:02", "band": "5GHz", "chan": "149"},
+                        {"ts": "Dec 24 18:18:26", "epoch": 100.0, "ap": "ap-a", "bssid": "aa:aa:aa:aa:aa:01", "band": "5GHz", "chan": "149"},
+                    ]
+                }
+            }
+        }
+        rc = analyze._build_roaming_chain({}, ce, 0.0, 200.0)
+        self.assertEqual(rc["total_roams"], 1)
 
 
 class RealDatasetsReplayTests(unittest.TestCase):

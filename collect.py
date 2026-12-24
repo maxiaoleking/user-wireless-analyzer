@@ -31,7 +31,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from aruba_ro import (ArubaClient, ArubaError, EmptyResponse,  # noqa: E402
-                      validate_cli_arg)
+                      RawShowRecorder, validate_cli_arg)
 from locate import norm_mac, FM_MAP  # noqa: E402
 
 CLIENT_TABLE_REQUIRED = ["MAC", "Tx_Pkts", "Rx_Pkts", "Tx_Rate", "Rx_Rate"]
@@ -495,6 +495,9 @@ def _parse_fixed_width_dp_lines(lines, filter_ip=None):
         sport = _slice(ln, ("sport",))
         dport = _slice(ln, ("dport",))
         cntr = _slice(ln, ("cntr",))
+        age = _slice(ln, ("age",))
+        tage = _slice(ln, ("tage",))
+        dest = _slice(ln, ("destination",))
         pkts = _slice(ln, ("packets", "pkts"))
         bts = _slice(ln, ("bytes",))
         flags = _slice(ln, ("flags",), to_end_if_last=not has_cpu_col)
@@ -503,6 +506,7 @@ def _parse_fixed_width_dp_lines(lines, filter_ip=None):
         parsed.append({
             "Source IP": src, "Destination IP": dst, "Prot": prot,
             "SPort": sport, "DPort": dport, "Cntr": cntr,
+            "Age": age, "TAge": tage, "Destination": dest,
             "Pkts": pkts, "Bytes": bts, "Flags": flags,
         })
     return parsed
@@ -572,7 +576,10 @@ def classify_datapath_rows(rows, client_ip):
     all_deny, biz_deny, noise_deny, inbound_deny = [], [], [], []
     nosyn_rows, nosyn_drop_rows = [], []
     redirect_rows, bw_rows = [], []
+    flow_snapshots = []
     flow_map = {}
+    total_dl_bytes, total_ul_bytes = 0, 0
+    total_dl_pkts, total_ul_pkts = 0, 0
 
     for x in rows or []:
         src = str(x.get("Source IP") or x.get("src") or "").strip()
@@ -582,16 +589,39 @@ def classify_datapath_rows(rows, client_ip):
         dport = str(x.get("DPort") or x.get("dport") or "").strip()
         pkts = to_int(x.get("Pkts") if x.get("Pkts") is not None else x.get("Packets") if x.get("Packets") is not None else x.get("pkts"))
         bts = to_int(x.get("Bytes") if x.get("Bytes") is not None else x.get("bytes"))
+        age = to_int(x.get("Age") if x.get("Age") is not None else x.get("age"))
+        tage = str(x.get("TAge") or x.get("tage") or "").strip()
         cntr = str(x.get("Cntr") or x.get("cntr") or "").strip()
         flags = str(x.get("Flags") or x.get("flags") or "").strip()
         flag_set = set(flags)
         is_noise = _is_background_noise_flow(src, dst, prot, sport, dport)
+        direction = "other"
+        if client_ip:
+            if dst == client_ip and src != client_ip:
+                direction = "dl"
+            elif src == client_ip and dst != client_ip:
+                direction = "ul"
         compact = {
             "src": src, "dst": dst, "prot": prot,
             "sport": sport, "dport": dport,
             "pkts": pkts, "bytes": bts, "flags": flags,
-            "noise": is_noise,
+            "noise": is_noise, "dir": direction,
         }
+        if age is not None:
+            compact["age"] = age
+        if tage:
+            compact["tage"] = tage
+
+        if not is_noise and (pkts is not None or bts is not None):
+            flow_snapshots.append(compact)
+            p_val = pkts or 0
+            b_val = bts or 0
+            if direction == "dl":
+                total_dl_pkts += p_val
+                total_dl_bytes += b_val
+            elif direction == "ul":
+                total_ul_pkts += p_val
+                total_ul_bytes += b_val
 
         if "R" in flag_set:
             redirect_rows.append(compact)
@@ -644,8 +674,15 @@ def classify_datapath_rows(rows, client_ip):
             if to_int(pport) == 53:
                 dns_unanswered.append(rec)
 
+    flow_snapshots.sort(key=lambda r: (r.get("bytes") or 0, r.get("pkts") or 0), reverse=True)
     return {
         "total_sessions": len(rows or []),
+        "total_dl_bytes": total_dl_bytes,
+        "total_ul_bytes": total_ul_bytes,
+        "total_dl_pkts": total_dl_pkts,
+        "total_ul_pkts": total_ul_pkts,
+        "flow_snapshots": flow_snapshots[:200],
+        "top_flows": flow_snapshots[:15],
         "deny_count": len(all_deny),
         "deny_samples": (biz_deny + inbound_deny + noise_deny)[:25],
         "business_deny_count": len(biz_deny),
@@ -663,6 +700,125 @@ def classify_datapath_rows(rows, client_ip):
         "bw_policed_count": len(bw_rows),
         "bw_policed_samples": bw_rows[:15],
     }
+
+
+def probe_global_datapath_sessions(client):
+    """采集控制器全局 `show datapath session` 快照（失败时回退 `show datapath session table`）。"""
+    rows, raw_lines = [], []
+    used_cmd = "show datapath session"
+    t0 = time.time()
+    try:
+        r = client.run(used_cmd)
+        rows = _all_rows(r)
+        raw_lines = r.text_lines()
+        if not rows and raw_lines:
+            rows = _parse_dp_text_lines(raw_lines)
+    except ArubaError:
+        try:
+            used_cmd = "show datapath session table"
+            r = client.run(used_cmd)
+            rows = _all_rows(r)
+            raw_lines = r.text_lines()
+            if not rows and raw_lines:
+                rows = _parse_dp_text_lines(raw_lines)
+        except ArubaError as e:
+            return {"host": client.host, "cmd": used_cmd, "ts": time.time(),
+                    "iso": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "available": False, "error": str(e)[:200], "flows": []}
+
+    elapsed_s = round(time.time() - t0, 2)
+    flows = []
+    for x in rows or []:
+        src = str(x.get("Source IP") or x.get("src") or "").strip()
+        dst = str(x.get("Destination IP") or x.get("dst") or "").strip()
+        if not (src and dst):
+            continue
+        prot = str(x.get("Prot") or x.get("Proto") or x.get("prot") or "").strip()
+        sport = str(x.get("SPort") or x.get("sport") or "").strip()
+        dport = str(x.get("DPort") or x.get("dport") or "").strip()
+        if _is_background_noise_flow(src, dst, prot, sport, dport):
+            continue
+        pkts = to_int(x.get("Pkts") if x.get("Pkts") is not None else x.get("Packets") if x.get("Packets") is not None else x.get("pkts")) or 0
+        bts = to_int(x.get("Bytes") if x.get("Bytes") is not None else x.get("bytes")) or 0
+        if pkts <= 0 and bts <= 0:
+            continue
+        flags = str(x.get("Flags") or x.get("flags") or "").strip()
+        dest = str(x.get("Destination") or x.get("dest") or "").strip()
+        # 紧凑数组节省体积: [src, dst, prot, sport, dport, pkts, bytes, flags, dest]
+        flows.append([src, dst, prot, sport, dport, pkts, bts, flags, dest])
+
+    return {
+        "host": client.host,
+        "cmd": used_cmd,
+        "ts": time.time(),
+        "iso": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "elapsed_s": elapsed_s,
+        "available": True,
+        "total_sessions": len(rows or []),
+        "nonzero_flows": len(flows),
+        "flows": flows,
+    }
+
+
+def probe_global_user_map(client):
+    """采集控制器 `show user-table` 建立 IP -> 终端上下文映射表，用于全局 session 归因。"""
+    umap = {}
+    try:
+        r = client.run("show user-table")
+        for row in _all_rows(r):
+            if not isinstance(row, dict):
+                continue
+            ip = str(row.get("IP") or "").strip()
+            mac = norm_mac(row.get("MAC") or "") if row.get("MAC") else ""
+            if not ip or not IPV4_RE.match(ip) or ip == "0.0.0.0":
+                continue
+            essid_raw = str(row.get("Essid/Bssid/Phy") or "").strip()
+            essid = essid_raw.split("/")[0] if essid_raw else ""
+            umap[ip] = {
+                "mac": mac or None,
+                "name": str(row.get("Name") or "").strip() or None,
+                "hostname": str(row.get("Host Name") or "").strip() or None,
+                "ap_name": str(row.get("AP name") or "").strip() or None,
+                "essid": essid or None,
+                "role": str(row.get("Role") or "").strip() or None,
+                "forward_mode": str(row.get("Forward mode") or "").strip() or None,
+                "user_type": str(row.get("User Type") or "").strip() or None,
+            }
+    except ArubaError:
+        pass
+    return umap
+
+
+def collect_global_datapath_series(client, rounds=5, interval=5.0,
+                                   cancel_event=None, logger=None):
+    """执行全局 `show datapath session` 多轮增量采样（默认 5 次，间隔 5s）。"""
+    _log = logger or log
+    samples = []
+    for idx in range(rounds):
+        if cancel_event and cancel_event.is_set():
+            _log("全局 datapath 采样收到中止信号（已采 %d/%d）" % (len(samples), rounds))
+            break
+        t0 = time.time()
+        snap = probe_global_datapath_sessions(client)
+        snap["seq"] = idx + 1
+        samples.append(snap)
+        if snap.get("available"):
+            _log("global datapath(%d/%d): 总会话=%d 活跃流=%d  %.1fs" % (
+                idx + 1, rounds, snap.get("total_sessions", 0),
+                snap.get("nonzero_flows", 0), snap.get("elapsed_s", 0.0)))
+        else:
+            _log("WARN global datapath(%d/%d) 失败: %s" % (
+                idx + 1, rounds, snap.get("error") or "unknown"))
+            break
+        if idx < rounds - 1:
+            rem = max(0.0, float(interval) - (time.time() - t0))
+            if cancel_event:
+                if cancel_event.wait(rem):
+                    _log("全局 datapath 采样收到中止信号（已采 %d/%d）" % (len(samples), rounds))
+                    break
+            elif rem > 0:
+                time.sleep(rem)
+    return samples
 
 
 def probe_datapath_sessions(client, ip):
@@ -690,7 +846,7 @@ def probe_datapath_sessions(client, ip):
             return {"host": client.host, "ip": ip, "available": False, "error": str(e)[:200]}
 
     classified = classify_datapath_rows(rows, ip)
-    out = {"host": client.host, "ip": ip, "cmd": used_cmd, "available": True}
+    out = {"host": client.host, "ip": ip, "cmd": used_cmd, "ts": time.time(), "available": True}
     out.update(classified)
     if not rows and raw_lines:
         out["raw_sample"] = raw_lines[:8]
@@ -1573,9 +1729,23 @@ def probe_ap_gre_and_system(client, ap, include_system=True):
         kv2 = r2.kv()
         tabs2 = r2.tables or {}
 
-        # 1) 结构化表：Ethernet Duplex/Speed Settings（优先于文本正则，修复 8.13 low_eth_speed 漏检）
+        # 1) 结构化表：Ethernet Duplex/Speed Settings（优先于文本正则，修复 8.13 low_eth_speed 漏检
+        #    以及 AOS 8.10 未连接网口 Speed=Unknown / Duplex=Half 误报降速的噪音）
+        iface_running = {}
+        for tname, trows in tabs2.items():
+            m_ifc = re.match(r"ifconfig\s+output\s+for\s+(\S+)", tname.strip(), re.I)
+            if not m_ifc:
+                continue
+            ifc_name = m_ifc.group(1).strip().lower()
+            blob = " ".join(str(v) for row in (trows or []) if isinstance(row, dict)
+                            for v in row.values() if v is not None)
+            if blob:
+                iface_running[ifc_name] = bool(re.search(r"\bRUNNING\b", blob))
+
+        eth_ports = []
         eth_speed_mbps, eth_duplex, eth_iface = None, None, None
         low_link = False
+        low_port = None
         for tname, trows in tabs2.items():
             if "ethernet" in tname.lower() and "speed" in tname.lower():
                 for row in trows or []:
@@ -1584,17 +1754,45 @@ def probe_ap_gre_and_system(client, ap, include_system=True):
                     sp_raw = str(row.get("Speed (Mbps)") or row.get("Speed") or "").strip()
                     dp_raw = str(row.get("Duplex") or "").strip()
                     ifc = str(row.get("Iface") or row.get("Interface") or "").strip()
-                    if sp_raw.isdigit():
-                        sp_val = int(sp_raw)
-                        if eth_speed_mbps is None or sp_val < eth_speed_mbps:
-                            eth_speed_mbps = sp_val
-                            eth_duplex = dp_raw or eth_duplex
-                            eth_iface = ifc or eth_iface
-                        if sp_val <= 100:
-                            low_link = True
-                    if dp_raw and "half" in dp_raw.lower():
+                    an_raw = str(row.get("Autoneg") or "").strip()
+                    sp_val = int(sp_raw) if sp_raw.isdigit() and int(sp_raw) > 0 else None
+                    running = iface_running.get(ifc.lower()) if ifc else None
+                    # 仅将已协商出有效速率（>0）且未明确处于非 RUNNING 状态的接口视为有效链路
+                    if running is False:
+                        is_active = False
+                    elif sp_val is not None:
+                        is_active = True
+                    elif running is True:
+                        is_active = True
+                    else:
+                        is_active = False
+                    port_info = {
+                        "iface": ifc or None,
+                        "speed_mbps": sp_val,
+                        "speed_raw": sp_raw or None,
+                        "duplex": dp_raw or None,
+                        "autoneg": an_raw or None,
+                        "running": running,
+                        "active": is_active,
+                    }
+                    eth_ports.append(port_info)
+                    if not is_active:
+                        continue
+                    is_degraded = (sp_val is not None and sp_val <= 100) or bool(dp_raw and "half" in dp_raw.lower())
+                    if is_degraded:
                         low_link = True
-        if not low_link and eth_speed_mbps is None:
+                        if low_port is None or (
+                                sp_val is not None and (low_port["speed_mbps"] is None or sp_val < low_port["speed_mbps"])):
+                            low_port = port_info
+                    if sp_val is not None and (eth_speed_mbps is None or sp_val < eth_speed_mbps):
+                        eth_speed_mbps = sp_val
+                        eth_duplex = dp_raw or eth_duplex
+                        eth_iface = ifc or eth_iface
+        if low_port is not None:
+            eth_iface = low_port["iface"] or eth_iface
+            eth_speed_mbps = low_port["speed_mbps"] if low_port["speed_mbps"] is not None else eth_speed_mbps
+            eth_duplex = low_port["duplex"] or eth_duplex
+        if not low_link and eth_speed_mbps is None and not eth_ports:
             low_link = bool(re.search(
                 r"(?:speed|eth\d|port|link|duplex)[^\n]{0,40}\b(?:10|100)\s*(?:Mb/s|Mbps)\b|\bhalf[- ]?duplex\b|\b(?:10|100)Mb/s\b",
                 raw_txt, re.I))
@@ -1682,6 +1880,7 @@ def probe_ap_gre_and_system(client, ap, include_system=True):
                    if re.search(r"cpu|mem|load|eth|speed|duplex|err|drop|uptime|reboot|poe|power", k, re.I)},
             "low_eth_speed": low_link,
             "eth_iface": eth_iface, "eth_speed_mbps": eth_speed_mbps, "eth_duplex": eth_duplex,
+            "eth_ports": eth_ports,
             "poe_supply": poe_supply, "lldp_power": lldp_power, "poe_restricted": poe_restricted,
             "mtu_discovery": mtu_rows[:6], "mtu_1500_ok": mtu_1500_ok,
             "mtu_1578_ok": mtu_1578_ok, "gre_mtu_frag_risk": gre_mtu_frag_risk,
@@ -1982,15 +2181,18 @@ def _match_bss_to_radio(bss_info, ap_radios):
 # ---------------------------------------------------------------------------
 class Collector(object):
     def __init__(self, host, user, password, port=None, timeout=30,
-                 logger=None, verify_tls=False, user_host=None):
+                 logger=None, verify_tls=False, user_host=None, raw_recorder=None):
         self._username = user
         self._password = password
         self._req_port = port
         self._timeout = timeout
         self._rerouted_audit = []
         self._cached_seed_user = None
-        self.c = ArubaClient(host, user, password, port=port, timeout=timeout,
-                             verify_tls=verify_tls)
+        self.raw_recorder = raw_recorder
+        _ckw = {"verify_tls": verify_tls}
+        if raw_recorder is not None:
+            _ckw["raw_recorder"] = raw_recorder
+        self.c = ArubaClient(host, user, password, port=port, timeout=timeout, **_ckw)
         self.c.detect_port()
         self.c.login()
         self.host = host
@@ -2002,7 +2204,7 @@ class Collector(object):
         if user_host and user_host != host:
             try:
                 uc = ArubaClient(user_host, user, password, port=port,
-                                 timeout=timeout, verify_tls=verify_tls)
+                                 timeout=timeout, **_ckw)
                 uc.detect_port()
                 uc.login()
                 self.uac = uc
@@ -2070,9 +2272,10 @@ class Collector(object):
             return False
         self._log("[AAC 自动路由纠偏] 控制器 %s 显示 AP %s 真实射频锚点为 AAC=%s (%s)，正在切换射频采集会话…"
                   % (self.host, ap, true_aac, reason_label))
-        new_c = ArubaClient(true_aac, self._username, self._password,
-                            port=self._req_port, timeout=self._timeout,
-                            verify_tls=self.verify_tls)
+        _nkw = {"port": self._req_port, "timeout": self._timeout, "verify_tls": self.verify_tls}
+        if self.raw_recorder is not None:
+            _nkw["raw_recorder"] = self.raw_recorder
+        new_c = ArubaClient(true_aac, self._username, self._password, **_nkw)
         new_c.detect_port()
         new_c.login()
         if preserve_as_uac and self.uac is None:
@@ -2204,8 +2407,10 @@ class Collector(object):
         if self.uac is not None and (not user_host or user_host == self.uac.host):
             uc = self.uac
         elif user_host and user_host != self.host:
-            temp_uc = ArubaClient(user_host, self._username, self._password,
-                                  timeout=self.c.timeout, verify_tls=self.verify_tls)
+            _tkw = {"timeout": self.c.timeout, "verify_tls": self.verify_tls}
+            if self.raw_recorder is not None:
+                _tkw["raw_recorder"] = self.raw_recorder
+            temp_uc = ArubaClient(user_host, self._username, self._password, **_tkw)
             temp_uc.detect_port()
             temp_uc.login()
             uc = temp_uc
@@ -2604,9 +2809,15 @@ def cmd_collect(a, logger=None, cancel_event=None, events_fn=None, extra_meta=No
     _log = logger or log
     uhost = getattr(a, "user_host", "") or ""
     vmac = norm_mac(a.victim_mac) if a.victim_mac else None
+    raw_recorder = None
+    raw_dir = None
+    if getattr(a, "outdir", ""):
+        os.makedirs(a.outdir, exist_ok=True)
+        raw_dir = os.path.join(a.outdir, "raw")
+        raw_recorder = RawShowRecorder(raw_dir)
     col = Collector(a.host, a.user, a.password, port=a.port, timeout=a.timeout,
                     logger=_log, verify_tls=getattr(a, "verify_tls", False),
-                    user_host=uhost or None)
+                    user_host=uhost or None, raw_recorder=raw_recorder)
     try:
         _log("初始连接 AC=%s:%s%s" % (col.host, col.port, (" | UAC=%s" % col.uac.host) if col.uac else ""))
         ap = col.ap_by_name(a.ap)
@@ -2648,6 +2859,7 @@ def cmd_collect(a, logger=None, cancel_event=None, events_fn=None, extra_meta=No
                 "bss_table": bss, "vaps_per_radio": vaps_per_radio,
                 "radios": radios, "rounds": a.rounds,
                 "interval": a.interval, "max_stations": max_stations,
+                "raw_dir": "raw" if raw_dir else None,
                 "started": time.strftime("%Y-%m-%d %H:%M:%S")}
         meta.update(extra)
 
@@ -2673,9 +2885,9 @@ def cmd_collect(a, logger=None, cancel_event=None, events_fn=None, extra_meta=No
                 meta["client_context"] = ctx
                 dp = ev.get("commands", {}).get("datapath_sessions") or {}
                 if dp.get("available"):
-                    _log("datapath(start): 总会话=%d 业务D=%d(噪音D=%d) 零回包黑洞=%d R重定向=%d Y(No-SYN)=%d" % (
+                    _log("datapath(start 1/8): 总会话=%d 业务D=%d(噪音D=%d) R重定向=%d Y(No-SYN)=%d" % (
                         dp.get("total_sessions", 0), dp.get("business_deny_count", 0),
-                        dp.get("noise_deny_count", 0), dp.get("unanswered_count", 0),
+                        dp.get("noise_deny_count", 0),
                         dp.get("redirect_count", 0), dp.get("nosyn_count", 0)))
                 if ctx.get("role"):
                     meta["role_rights"] = probe_role_rights(col.user_client, ctx["role"])
@@ -2785,6 +2997,19 @@ def cmd_collect(a, logger=None, cancel_event=None, events_fn=None, extra_meta=No
         snaps = []
         prev_ct = None
         cancelled = False
+        dp_target_total = 8
+        dp_mid_target = max(0, dp_target_total - 2)  # start(1) + mid(6) + end(1) = 8
+        dp_mid_samples = []
+        dp_client_ip = (ctx.get("ip") or "") if vmac else ""
+        dp_enabled = bool(vmac and dp_client_ip and IPV4_RE.match(dp_client_ip)
+                          and dp_client_ip != "0.0.0.0" and not meta.get("bridge_mode_l2_only"))
+        dp_mid_slots = {}
+        if dp_enabled and a.rounds > 0:
+            for k_i in range(dp_mid_target):
+                r_idx = int((k_i + 1) * a.rounds / (dp_mid_target + 1))
+                r_idx = max(0, min(a.rounds - 1, r_idx))
+                dp_mid_slots[r_idx] = dp_mid_slots.get(r_idx, 0) + 1
+        meta["datapath_samples"] = dp_mid_samples
         try:
             for i in range(a.rounds):
                 if cancel_event and cancel_event.is_set():
@@ -2811,6 +3036,22 @@ def cmd_collect(a, logger=None, cancel_event=None, events_fn=None, extra_meta=No
                 snaps.append(s)
                 n = len(s["client_table"]["rows"])
                 _log("round %d/%d  clients=%d  %.1fs" % (i + 1, a.rounds, n, s["elapsed_s"]))
+                # 均匀补采中间态 datapath session（目标总计 8 次：start + 6 mid + end）
+                n_mid_here = dp_mid_slots.get(i, 0) if dp_enabled else 0
+                for _m_i in range(n_mid_here):
+                    if len(dp_mid_samples) >= dp_mid_target:
+                        break
+                    dp_m = probe_datapath_sessions(col.user_client, dp_client_ip)
+                    dp_m["round"] = i
+                    dp_m["iso"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    dp_m["sample_seq"] = len(dp_mid_samples) + 2
+                    dp_mid_samples.append(dp_m)
+                    if dp_m.get("available"):
+                        _log("datapath(%d/%d): 总会话=%d 业务D=%d(噪音D=%d) R重定向=%d Y(No-SYN)=%d" % (
+                            dp_m["sample_seq"], dp_target_total,
+                            dp_m.get("total_sessions", 0), dp_m.get("business_deny_count", 0),
+                            dp_m.get("noise_deny_count", 0), dp_m.get("redirect_count", 0),
+                            dp_m.get("nosyn_count", 0)))
                 # Phase 2 按需驱动层兜底：仅在首轮受害者 client-stats 失败/0字节 或 ap_association 不可用时触发
                 if i == 0 and vmac and not meta.get("client_info_start"):
                     v_st = (s.get("stations") or {}).get(vmac)
@@ -2874,10 +3115,22 @@ def cmd_collect(a, logger=None, cancel_event=None, events_fn=None, extra_meta=No
             try:
                 meta["client_evidence_end"] = col.client_evidence(
                     a.ap, vmac, user_host=uhost, audit_out=uac_audit, seed_user=seed_user)
+                dp_e = (meta["client_evidence_end"].get("commands") or {}).get("datapath_sessions") or {}
+                if dp_e.get("available"):
+                    _log("datapath(end %d/8): 总会话=%d 业务D=%d(噪音D=%d) R重定向=%d Y(No-SYN)=%d" % (
+                        len(dp_mid_samples) + 2,
+                        dp_e.get("total_sessions", 0), dp_e.get("business_deny_count", 0),
+                        dp_e.get("noise_deny_count", 0),
+                        dp_e.get("redirect_count", 0), dp_e.get("nosyn_count", 0)))
                 _log("终端证据(end)与双向 datapath session(end) 已采集")
             except ArubaError as e:
                 meta["client_evidence_end"] = {"error": str(e)[:200]}
                 _log("WARN 终端证据(end)失败: %s" % str(e)[:150])
+        if not cancelled and not meta.get("bridge_mode_l2_only"):
+            meta["global_user_map"] = probe_global_user_map(col.user_client)
+            meta["global_datapath_samples"] = collect_global_datapath_series(
+                col.user_client, rounds=5, interval=5.0,
+                cancel_event=cancel_event, logger=_log)
         for rec in col.c.audit_log:
             rec.setdefault("stage", "采集(AAC)")
         if col.uac is not None:
@@ -2887,8 +3140,12 @@ def cmd_collect(a, logger=None, cancel_event=None, events_fn=None, extra_meta=No
         all_audit = list(locate_audit) + list(col._rerouted_audit) + list(col.c.audit_log) + list(uac_audit)
         meta["command_audit"] = all_audit
         meta["command_summary"] = summarize_command_audit(all_audit)
+        if raw_recorder is not None:
+            meta["raw_count"] = raw_recorder.count
         with open(fn, "w", encoding="utf-8") as f:
             json.dump({"meta": meta, "snaps": snaps}, f, ensure_ascii=False, indent=1)
+        if raw_recorder is not None:
+            _log("原始 show 命令已完整保存至: %s (%d 条)" % (raw_dir, raw_recorder.count))
         _log("done -> %s (%d snaps%s)" % (fn, len(snaps), ", cancelled" if cancelled else ""))
         return 0 if snaps else 3
     finally:

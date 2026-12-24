@@ -18,7 +18,7 @@ import zipfile
 
 
 def _status_sym(st):
-    return {"ISSUE": "◆ 强证据", "WARN": "▲ 疑似异常", "OK": "● 已排除", "UNKNOWN": "○ 证据缺失"}.get(st, st)
+    return {"ISSUE": "◆ 强证据", "WARN": "▲ 疑似异常", "OK": "● 未见异常", "UNKNOWN": "○ 证据缺失"}.get(st, st)
 
 
 def _write_xlsx_stdlib(sheets_spec, path):
@@ -172,8 +172,8 @@ def _build_excel_sheets(o):
          round(v.get("own_airtime_pct_of_window") or 0, 4)],
         ["最忙 radio (r%s) Channel Busy 均值 (%%)" % v.get("busiest_radio", "?"),
          round(v.get("max_channel_busy_avg_pct") or 0, 1)],
-        ["Datapath 会话 (业务D / 已清洗噪音D / 零回包黑洞 / Y)",
-         "业务拦截=%d(持续%d) | 已清洗噪音D=%d 入向保护=%d | 零回包黑洞=%d(DNS=%d) | Y=%d (总会话 %d)" % (
+        ["Datapath 会话 (业务D / 已清洗噪音D / 单向候选 / Y)",
+         "业务拦截=%d(持续%d) | 已清洗噪音D=%d 入向保护=%d | 单向候选=%d(DNS=%d) | Y=%d (总会话 %d)" % (
              dp.get("business_deny_count", dp.get("deny_count", 0)),
              dp.get("persisted_business_deny", dp.get("persisted_deny", 0)),
              dp.get("noise_deny_count", 0), dp.get("inbound_deny_count", 0),
@@ -418,7 +418,7 @@ def _build_excel_sheets(o):
         for rd, cr_d in sorted((cc.get("radios") or {}).items()):
             for g in cr_d["neighbors"]:
                 okind = ("主副信道错位碰撞(ACI)" if g.get("pri_sec_collision")
-                         else ("同主信道(CCI)" if g["same_primary"] else g.get("overlap_kind", "重叠")))
+                         else ("同信道块不同主信道(CCI)" if g.get("overlap_kind") == "cochannel_diff_primary" else ("同主信道(CCI)" if g["same_primary"] else g.get("overlap_kind", "重叠"))))
                 ccr.append([
                     bname, "r%s" % rd, cr_d["chan"], g.get("bssid_display") or (g["bssid_base"] + ":*"),
                     ", ".join(g["essids"]), g["ap_type"], g["chan"], g["width"],
@@ -437,7 +437,7 @@ def _build_excel_sheets(o):
     dyr, dy_hl = [], []
     for r in (dp.get("unanswered_samples") or []):
         dy_hl.append(len(dyr))
-        dyr.append(["零回包上游黑洞", r.get("src"), r.get("dst"), r.get("prot"), r.get("dport"),
+        dyr.append(["单向未回包会话候选", r.get("src"), r.get("dst"), r.get("prot"), r.get("dport"),
                     r.get("flags"), "Fwd=%s包 / Rev=%s包" % (r.get("pkts"), r.get("rev_pkts", 0))])
     for r in (dp.get("business_deny_samples") or dp.get("deny_samples") or []):
         if r.get("noise"):
@@ -770,9 +770,9 @@ def write_html(o, path):
         "<title>Aruba 全栈 6 维专家因果取证报告 · %s</title>" % esc(m.get("ap") or m.get("victim_mac")),
         "<style>%s</style></head><body>" % CSS,
         "<header><div class='wrap'>",
-        "<div class='kicker'>Aruba AOS8 Full-Stack 6D Causal Forensics · v4.1.0 · show-only</div>",
+        "<div class='kicker'>Aruba AOS8 Full-Stack 6D Causal Forensics · v4.1.5 · show-only</div>",
         "<h1>Aruba 全栈 6 维无线故障因果归因报告</h1>",
-        "<div class='sub'>对齐 Aruba ACMX 专家体系：UAC/AAC 双平面、Tunnel/Bridge 转发感知、双向 MCS/双 SNR 链路预算、频谱四象限细分与双向会话黑洞定界（全程只读 show）。</div>",
+        "<div class='sub'>对齐 Aruba ACMX 专家体系：UAC/AAC 双平面、Tunnel/Bridge 转发感知、下行 MCS/双向 PHY Rate/双 SNR 链路预算、频谱四象限细分与会话增量定界（全程只读 show）。</div>",
         "<div class='meta'>",
         "<span>AP %s</span>" % esc(m.get("ap") or "离线取证"),
         "<span>终端 %s</span>" % esc(m.get("victim_mac") or "全 AP 体检"),
@@ -878,7 +878,7 @@ def write_html(o, path):
 
     # 01 时间轴 + 双向 MCS 分布
     if tv and tv.get("series"):
-        s01_title = "空口微突发、卡顿打点闭环与双向 MCS 分布" if le else "空口微突发与双向 MCS 分布"
+        s01_title = "空口微突发、卡顿打点闭环与下行 MCS 分布（%d 轮采样 → %d 个差分区间）" % (o.get("rounds") or 0, max(0, (o.get("rounds") or 0) - 1)) if le else "空口微突发与下行 MCS 分布（%d 轮采样 → %d 个差分区间）" % (o.get("rounds") or 0, max(0, (o.get("rounds") or 0) - 1))
         P.append("<h2><span class='num'>01</span>%s</h2><div class='rule'></div>" % s01_title)
         P.append("<div class='chart'><h4>所在 Radio (r%s) Channel Busy 1s（青蓝）vs 100ms 微突发峰值（Aruba 橙虚线）</h4>"
                  "<p class='note'>%s微突发取自 radio-stats @ beacon intvl。</p>%s</div>"
@@ -912,7 +912,7 @@ def write_html(o, path):
 
     # 03 客户端表
     if o.get("clients"):
-        P.append("<h2><span class='num'>03</span>客户端空口、双向 MCS、双 SNR 与重传丢包</h2><div class='rule'></div>")
+        P.append("<h2><span class='num'>03</span>客户端空口、下行 MCS、双向 PHY Rate 与双 SNR</h2><div class='rule'></div>")
         P.append("<table><thead><tr><th>MAC</th><th>radio</th><th>占窗口</th>"
                  "<th>下行/上行Mbps(AP视角)</th><th>下行/上行重传</th><th>重传丢包</th><th>下行Tx MCS</th><th>上行Rx MCS</th>"
                  "<th>PHY Tx/Rx</th><th>最低SNR(ACK/Rx)</th><th>WMM/PS</th></tr></thead><tbody>")
@@ -957,7 +957,8 @@ def write_html(o, path):
                          "<th>信道/带宽</th><th>干扰耦合类型</th><th>重叠子信道</th><th>RSSI</th><th>age</th></tr></thead><tbody>")
                 for g in cr_d["neighbors"][:15]:
                     okind = ("⚠ 主副错位/邻频碰撞" if g.get("pri_sec_collision")
-                             else ("同主信道(CCI)" if g.get("same_primary") else "副信道重叠"))
+                             else ("同信道块(CCI)" if g.get("overlap_kind") == "cochannel_diff_primary"
+                                   else ("同主信道(CCI)" if g.get("same_primary") else "副信道重叠")))
                     P.append("<tr%s><td class='mono'>%s</td><td>%s</td><td>%s</td><td>%s/%s</td>"
                              "<td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
                                  " class='bad'" if (not g.get("stale") and ((g.get("curr_rssi") or 999) <= 70 or g.get("pri_sec_collision"))) else "",
@@ -972,16 +973,16 @@ def write_html(o, path):
         P.append("<p class='note'>无同频邻居扫描数据（离线模式或未采集）。</p>")
 
     # 05 双向会话与上游定界
-    P.append("<h2><span class='num'>05</span>双向会话防火墙定界（零回包黑洞 / 业务 ACL D / 噪音清洗）</h2><div class='rule'></div>")
+    P.append("<h2><span class='num'>05</span>双向会话防火墙定界（单向未回包候选 / 业务 ACL D / 噪音清洗）</h2><div class='rule'></div>")
     if dp.get("available"):
         P.append("<p class='note'>活跃会话 %d 条 · <b>真实业务 D 拦截</b>: %d 条（已清洗广播/NetBIOS噪音 %d 条、入向保护 %d 条）· "
-                 "<b>双向零回包上游黑洞</b>: %d 条（DNS=%d）· <b>Y (No-SYN)</b>: %d 条（终端 IP: %s）</p>"
+                 "<b>单向未回包会话候选</b>: %d 条（DNS=%d，含 UDP/短时单向，不作黑洞定论）· <b>Y (No-SYN)</b>: %d 条（终端 IP: %s）</p>"
                  % (dp.get("total_sessions", 0), dp.get("business_deny_count", dp.get("deny_count", 0)),
                     dp.get("noise_deny_count", 0), dp.get("inbound_deny_count", 0),
                     dp.get("unanswered_count", 0), dp.get("dns_unanswered_count", 0),
                     dp.get("nosyn_count", 0), esc(dp.get("ip"))))
         dy_all = (
-            [("◆ 零回包上游黑洞", r) for r in (dp.get("unanswered_samples") or [])]
+            [("○ 单向未回包候选", r) for r in (dp.get("unanswered_samples") or [])]
             + [("◆ D · 业务ACL拦截", r) for r in (dp.get("business_deny_samples") or [])]
             + [("▲ R · Portal重定向", r) for r in (dp.get("redirect_samples") or [])]
             + [("▲ Y · No-SYN会话", r) for r in (dp.get("nosyn_samples") or [])]
@@ -1132,7 +1133,7 @@ def write_html(o, path):
     else:
         P.append("<p class='note'>无命令审计记录。</p>")
 
-    P.append("<footer>本报告由 Aruba 空口与无线全栈 6 维因果取证工具链 v4.1.0 自动生成 · 全程只读 show 命令 · 零配置下发</footer>")
+    P.append("<footer>本报告由 Aruba 空口与无线全栈 6 维因果取证工具链 v4.1.5 自动生成 · 全程只读 show 命令 · 零配置下发</footer>")
     P.append("</div>"
              "<script>if(window.self===window.top&&location.hostname==='127.0.0.1'){"
              "var b=document.createElement('button');b.textContent='← 返回主页面';"

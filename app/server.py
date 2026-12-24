@@ -38,7 +38,7 @@ import analyze as analyze_mod
 import report as report_mod
 
 APP_NAME = "AirtimeAnalyzer"
-VERSION = "4.1.0"
+VERSION = "4.1.5"
 
 
 def default_data_dir():
@@ -122,6 +122,16 @@ def public_meta(t):
         "rounds", "interval", "max_stations", "auto_focus", "auto_cluster", "verify_tls",
         "error", "started", "finished", "attribution", "primary_layer", "headline")}
     m["has_raw"] = os.path.exists(os.path.join(t["dir"], "collect_run.json"))
+    raw_idx = os.path.join(t["dir"], "raw", "index.jsonl")
+    m["has_raw_show"] = os.path.isdir(os.path.join(t["dir"], "raw")) or os.path.isdir(os.path.join(t["dir"], "locate_raw"))
+    raw_cnt = 0
+    if os.path.exists(raw_idx):
+        try:
+            with open(raw_idx, encoding="utf-8") as rf:
+                raw_cnt = sum(1 for ln in rf if ln.strip())
+        except OSError:
+            pass
+    m["raw_show_count"] = raw_cnt
     m["has_offline"] = os.path.exists(os.path.join(t["dir"], "offline_evidence.json"))
     m["has_analysis"] = os.path.exists(os.path.join(t["dir"], "analysis.json"))
     m["events_count"] = len(t.get("events") or [])
@@ -410,7 +420,7 @@ def run_full_pipeline(t):
 
 def run_reanalyze(t):
     try:
-        set_phase(t, "analyzing", step_text="使用 v4.1.0 因果引擎重新分析源数据")
+        set_phase(t, "analyzing", step_text="使用 v4.1.5 因果引擎重新分析源数据")
         raw = os.path.join(t["dir"], "collect_run.json")
         off = os.path.join(t["dir"], "offline_evidence.json")
         oe = None
@@ -580,6 +590,24 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, f.read(), "text/html; charset=utf-8")
         if sub == "/file":
             kind = (qs.get("kind") or [""])[0]
+            if kind == "raw_zip":
+                import io
+                import zipfile
+                raw_dirs = [d for d in ("raw", "locate_raw") if os.path.isdir(os.path.join(t["dir"], d))]
+                if not raw_dirs:
+                    return self._send(404, {"error": "no raw show files"})
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    for sub_d in raw_dirs:
+                        base_d = os.path.join(t["dir"], sub_d)
+                        for root, _dirs, files in os.walk(base_d):
+                            for fn in sorted(files):
+                                full_p = os.path.join(root, fn)
+                                arc_p = os.path.relpath(full_p, t["dir"])
+                                zf.write(full_p, arc_p)
+                dl = "%s_raw_show.zip" % t["id"]
+                return self._send(200, buf.getvalue(), "application/zip",
+                                  {"Content-Disposition": 'attachment; filename="%s"' % dl})
             if kind not in FILES:
                 return self._send(400, {"error": "bad kind"})
             name, ctype = FILES[kind]

@@ -737,7 +737,7 @@ function viewDone(d) {
     <div class="ev-card"><h4>Evidence 03 · Policy &amp; Upstream</h4>
       <div class="kv-row"><span class="k">接入与认证</span><span class="v">${esc(STATUS_SYM[(layers.access_auth || {}).status] || "—")}</span></div>
       <div class="kv-row"><span class="k">业务 ACL 持续拦截 (D)</span><span class="v mono">${dp.available ? `${dp.persisted_business_deny != null ? dp.persisted_business_deny : (dp.persisted_deny || 0)} 条` : "Unknown"}</span></div>
-      <div class="kv-row"><span class="k">持续零回包黑洞</span><span class="v mono">${dp.available ? `${dp.persisted_unanswered || 0} 条 (单快照 ${dp.unanswered_count || 0})` : "Unknown"}</span></div>
+      <div class="kv-row"><span class="k">会话采样次数</span><span class="v mono">${dp.available ? `${dp.snapshots || 1} 次 (峰值 ${dp.total_sessions || 0} 条)` : "Unknown"}</span></div>
     </div>
   </div>`;
 
@@ -831,6 +831,7 @@ function viewDone(d) {
         <a class="dl" download="${esc(m.id)}_report.xlsx" href="/api/tasks/${m.id}/file?kind=xlsx&token=${TOKEN}">Excel 报告</a>
         <a class="dl" download="${esc(m.id)}_report.html" href="/api/tasks/${m.id}/file?kind=html&token=${TOKEN}">HTML 报告</a>
         ${m.has_raw ? `<a class="dl" download="${esc(m.id)}_collect_run.json" href="/api/tasks/${m.id}/file?kind=raw&token=${TOKEN}">空口源数据 JSON</a>` : ""}
+        ${m.has_raw_show ? `<a class="dl" download="${esc(m.id)}_raw_show.zip" href="/api/tasks/${m.id}/file?kind=raw_zip&token=${TOKEN}">原始 show 打包${m.raw_show_count ? ` (${esc(m.raw_show_count)}条)` : ""}</a>` : ""}
         ${m.has_offline ? `<a class="dl" download="${esc(m.id)}_offline_evidence.json" href="/api/tasks/${m.id}/file?kind=offline&token=${TOKEN}">离线证据 JSON</a>` : ""}
         <a class="dl" download="${esc(m.id)}_analysis.json" href="/api/tasks/${m.id}/file?kind=analysis&token=${TOKEN}">分析 JSON</a>
         <a class="dl" download="${esc(m.id)}_log.txt" href="/api/tasks/${m.id}/file?kind=log&token=${TOKEN}">日志</a>
@@ -958,17 +959,34 @@ function renderTabBody(a, tab) {
     const nosyn = dp.nosyn_samples || [];
     const redir = dp.redirect_samples || [];
     const bizCnt = dp.business_deny_count != null ? dp.business_deny_count : bizDeny.length;
+    const sd = dp.session_delta || {};
+    const sdFlows = sd.top_delta_flows || [];
+    const gd = a.global_datapath_top || {};
+    const gdClients = gd.top_clients || [];
+    const fmtMB = b => ((Number(b) || 0) / (1024 * 1024)).toFixed(2);
     return `${dp.available ? `<div class="scope-pills" style="margin-bottom:12px">
         <span class="scope-pill">终端 IP：<b>${esc(dp.ip || "—")}</b></span>
         <span class="scope-pill">活跃会话：<b>${esc(dp.total_sessions)}</b></span>
         <span class="scope-pill">真实业务 D 拦截：<b style="color:${bizCnt ? "var(--bad-txt)" : "var(--ok-txt)"}">${esc(bizCnt)}</b></span>
         <span class="scope-pill">已清洗噪音/入向 D：<b>${esc((dp.noise_deny_count || 0) + (dp.inbound_deny_count || 0))}</b></span>
-        <span class="scope-pill">双向零回包黑洞：<b style="color:${(dp.unanswered_count || 0) ? "var(--bad-txt)" : "var(--ok-txt)"}">${esc(dp.unanswered_count || 0)}</b>${dp.dns_unanswered_count ? ` (DNS=${esc(dp.dns_unanswered_count)})` : ""}</span>
+        <span class="scope-pill">会话快照数：<b>${esc(dp.snapshots || 1)}</b></span>
         <span class="scope-pill">Y (No-SYN)：<b style="color:${dp.nosyn_count ? "var(--warn-txt)" : "var(--ok-txt)"}">${esc(dp.nosyn_count)}</b></span>
+        ${sd.available ? `<span class="scope-pill">会话增量：<b>下行 ${esc(fmtMB(sd.delta_dl_bytes))}MB (${esc(sd.delta_dl_mbps)}Mbps) / 上行 ${esc(fmtMB(sd.delta_ul_bytes))}MB (${esc(sd.delta_ul_mbps)}Mbps)</b></span>` : ""}
       </div>` : '<div class="mut">未采集到 datapath session（Bridge 本地桥接转发模式、终端离线、无有效 IPv4 或纯 AP 体检）。</div>'}
-      ${unans.length ? `<h3 style="font-size:13.5px;margin:12px 0 8px;color:var(--bad-txt)">◆ 双向五元组零回包黑洞（终端已发 Fwd≥2 包，对端 Rev=0 包，明确排除无线空口）</h3>
-        <div class="tbl-wrap"><table><thead><tr><th>源 IP</th><th>目的 IP</th><th>协议</th><th>目的端口</th><th>正向/反向包数</th><th>Flags</th></tr></thead><tbody>
-        ${unans.map(r => `<tr class="hot"><td>${esc(r.src)}</td><td>${esc(r.dst)}</td><td>${esc(r.prot)}</td><td>${esc(r.dport)}</td><td>Fwd=${esc(r.pkts)} / Rev=${esc(r.rev_pkts || 0)}</td><td>${esc(r.flags)}</td></tr>`).join("")}
+      ${gd.available && gdClients.length ? `<h3 style="font-size:13.5px;margin:12px 0 8px">◆ 全局 datapath 会话高流量客户端 Top ${gdClients.length}（${esc(gd.snapshots)} 次采样 / 窗口 ${esc(gd.window_s)}s，共 ${esc(gd.total_clients_seen)} 个活跃客户端）</h3>
+        <div class="tbl-wrap"><table><thead><tr><th>#</th><th>客户端 IP / 身份</th><th>所属 AP / ESSID</th><th>下行 MB (Mbps)</th><th>上行 MB (Mbps)</th><th>合计 MB / 占比</th><th>峰值 Mbps</th><th>标签</th></tr></thead><tbody>
+        ${gdClients.map((c, idx) => {
+          const tags = [];
+          if (c.is_target) tags.push("目标终端");
+          if (c.same_ap && !c.is_target) tags.push("同AP");
+          if (c.high_traffic) tags.push("高流量");
+          const idTxt = [c.ip, c.hostname || c.name || "", c.mac || ""].filter(Boolean).join(" / ");
+          return `<tr${(c.high_traffic || c.is_target) ? ' class="hot"' : ""}><td>${idx + 1}</td><td>${esc(idTxt)}</td><td>${esc(c.ap_name || "—")}${c.essid ? ` / ${esc(c.essid)}` : ""}</td><td>${esc(fmtMB(c.dl_bytes))} (${esc(c.avg_dl_mbps)})</td><td>${esc(fmtMB(c.ul_bytes))} (${esc(c.avg_ul_mbps)})</td><td>${esc(fmtMB(c.total_bytes))} (${esc(c.share_pct)}%)</td><td>${esc(c.peak_total_mbps)}</td><td>${esc(tags.join(", ") || "—")}</td></tr>`;
+        }).join("")}
+      </tbody></table></div>` : ""}
+      ${sd.available && sdFlows.length ? `<h3 style="font-size:13.5px;margin:12px 0 8px;color:${(sd.heavy_download || sd.heavy_upload) ? "var(--warn-txt)" : "inherit"}">${(sd.heavy_download || sd.heavy_upload) ? "▲ " : ""}会话流量增量 Top ${sdFlows.length}（窗口 ${esc(sd.window_s)}s，活跃增量流 ${esc(sd.active_delta_flows)} 条 / 新增 ${esc(sd.new_flows)} 条）</h3>
+        <div class="tbl-wrap"><table><thead><tr><th>方向</th><th>源 IP:端口</th><th>目的 IP:端口</th><th>协议</th><th>增量字节(MB)</th><th>增量包数</th><th>速率(Mbps)</th><th>类型</th></tr></thead><tbody>
+        ${sdFlows.map(r => `<tr${r.rate_mbps >= 5 ? ' class="hot"' : ""}><td>${r.dir === "dl" ? "下行" : (r.dir === "ul" ? "上行" : "其他")}</td><td>${esc(r.src)}:${esc(r.sport)}</td><td>${esc(r.dst)}:${esc(r.dport)}</td><td>${esc(r.prot)}</td><td>${esc(fmtMB(r.delta_bytes))}</td><td>${esc(r.delta_pkts)}</td><td>${esc(r.rate_mbps)}</td><td>${r.is_new ? "新增" : "持续"}</td></tr>`).join("")}
       </tbody></table></div>` : ""}
       ${bizDeny.length ? `<h3 style="font-size:13.5px;margin:12px 0 8px;color:var(--bad-txt)">◆ D 标志：真实出向业务 ACL 拦截会话（已剔除广播/NetBIOS 噪音）</h3>
         <div class="tbl-wrap"><table><thead><tr><th>源 IP</th><th>目的 IP</th><th>协议</th><th>目的端口</th><th>Flags</th></tr></thead><tbody>
