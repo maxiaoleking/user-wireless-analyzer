@@ -1,6 +1,6 @@
 <div align="center">
 
-# 空口归因 · User Wireless Analyzer `v4.1.0`
+# 空口归因 · User Wireless Analyzer `v4.1.5`
 
 **面向 Aruba AOS 8.x 的纯只读单终端无线故障法医取证工作台（CLI + macOS / Windows 桌面 App）**
 
@@ -123,9 +123,9 @@ flowchart TD
 
 ### 方式一：桌面 App（macOS / Windows 10/11 零依赖推荐）
 
-- 从 [GitHub Releases](https://github.com/maxiaoleking/user-wireless-analyzer/releases) 下载对应平台最新 `v4.1.0` 安装包，或本地一键构建（详细排障与签名说明见 [app/安装说明.md](app/安装说明.md)）：
-  - **macOS 11+ (Apple Silicon & Intel Universal)**：`AirtimeAnalyzer-4.1.0.dmg`（本地 `app/build.sh` 产物名：`空口归因-4.1.0.dmg`）
-  - **Windows 10/11 x64 便携包**：`AirtimeAnalyzer-4.1.0-Win10-x64.zip`（本地 `app/build_win10.sh` 产物名：`空口归因-4.1.0-Win10-x64.zip`）
+- 从 [GitHub Releases](https://github.com/maxiaoleking/user-wireless-analyzer/releases) 下载对应平台最新 `v4.1.5` 安装包，或本地一键构建（详细排障与签名说明见 [app/安装说明.md](app/安装说明.md)）：
+  - **macOS 11+ (Apple Silicon & Intel Universal)**：`AirtimeAnalyzer-4.1.5.dmg`（本地 `app/build.sh` 产物名：`空口归因-4.1.5.dmg`）
+  - **Windows 10/11 x64 便携包**：`AirtimeAnalyzer-4.1.5-Win10-x64.zip`（本地 `app/build_win10.sh` 产物名：`空口归因-4.1.5-Win10-x64.zip`）
 - **本地源码直接启动 Web 工作台**：
   ```bash
   python3 app/server.py --port 8765
@@ -164,11 +164,12 @@ $PY report.py --analysis out/analysis_case1.json \
 | [aruba_ro.py](aruba_ro.py) | Aruba HTTPS REST 只读客户端与 `ArubaSessionPool`（`^show\s+` 白名单、会话续期、`ArubaAuthError`/`ArubaCommandError` 分离） |
 | [locate.py](locate.py) | Cluster 自动发现 + UAC/AAC 双平面定位 + `Bridge/Tunnel` 转发感知 + 多 AC 离线历史取证 |
 | [collect.py](collect.py) | UAC + S-UAC + AAC 采集器（含按需 `show ap debug client-info` 驱动层兜底与目标作用域心跳过滤） |
-| [analyze.py](analyze.py) | `v4.1.0` 6 维因果归因引擎（`Client Identity Profile`、`Roaming Timeline`、驱动窗口增量、CCA 三分法、因果优先级图） |
+| [analyze.py](analyze.py) | `v4.1.5` 6 维因果归因引擎（`NO_CONFIRMED_ROOT_CAUSE`、管理面流量全链路过滤、`Y(No-SYN)` 零包清洗、8×/5×5s Datapath 增量、CCI/ACI 子信道集合分类、漫游镜像去重） |
 | [report.py](report.py) | 多 Sheet Excel（内置标准库 OpenXML 兜底，无 `openpyxl` 亦可生成）+ 自包含单文件 HTML 报告生成器 |
 | [app/](app/) | `server.py`（含 `/api/test-connection`、`/api/import`）+ `web/`（Wireless Forensics Workbench）+ macOS Swift `WKWebView` 原生壳 + Win10 打包脚本 |
 | [tests/test_regression.py](tests/test_regression.py) | 自动化回归测试套件（安全边界、AOS 8.13 大集群真机结构、4,766 AP 降噪、`client-info` 兜底、接口与报告导出） |
-| [RELEASE_NOTES.md](RELEASE_NOTES.md) | `v4.1.0` 里程碑发版说明（与历史版本差异总览） |
+| [RELEASE_NOTES.md](RELEASE_NOTES.md) | `v4.1.5` 发版说明（含与历史版本差异总览） |
+| [USER_GUIDE.md](USER_GUIDE.md) | `v4.1.5` 完整用户使用手册（安装、采样、反误报规则、产物说明与 FAQ） |
 | [FIX_NOTES.md](FIX_NOTES.md) | 逐条问题修复清单与生产大网（脱敏） / Lab 前后对照 |
 | [使用手册.md](使用手册.md) | 全量只读 CLI 清单、6 维判据与操作手册 |
 | [缺陷清单.md](缺陷清单.md) | 历史 P0/P1/P2 全量缺陷审计单 |
@@ -181,11 +182,11 @@ $PY report.py --analysis out/analysis_case1.json \
 python3 tests/test_regression.py
 ```
 
-- **测试结果**：**39/39 项核心用例通过**（共 40 项，其中 1 项本地 `raw/` 实网目录回放用例在开源仓库无数据时自动 skip），已覆盖 `^show\s+` 安全拦截、AOS 8.13.0.1 集群与驱动层报文、4,766 AP 生产集群降噪、串台防护、OpenXML Excel 渲染与 `/api/test-connection` 接口校验。
+- **测试结果**：**45/45 项核心用例通过**（共 46 项，其中 1 项本地 `raw/` 实网目录回放用例在开源仓库无数据时自动 skip），已覆盖 `^show\s+` 安全拦截、AOS 8.10/8.13 真实报文、有线口活跃链路纠偏、Datapath 增量与管理面过滤、`RawShowRecorder`、CCI 同信道块分类与漫游镜像去重。
 - **支持平台**：ArubaOS 8.x（MD / Mobility Conductor 集群、VMC 与独立 AC，兼容 AOS 8.6–8.13+）。
-- **构建产物（`v4.1.0`）**：
-  - `AirtimeAnalyzer-4.1.0.dmg`（macOS 11+ universal，87,336,833 B，sha256 `a121b859…b66e2c`）
-  - `AirtimeAnalyzer-4.1.0-Win10-x64.zip`（Windows 10/11 x64，12,241,317 B，sha256 `56263f27…dd96c0`）
+- **构建产物（`v4.1.5`）**：
+  - `AirtimeAnalyzer-4.1.5.dmg`（macOS 11+ universal，87,668,692 B，sha256 `327edc10…7ec92d`）
+  - `AirtimeAnalyzer-4.1.5-Win10-x64.zip`（Windows 10/11 x64，12,349,413 B，sha256 `8d0034dc…1ed85e`）
 
 ## License
 

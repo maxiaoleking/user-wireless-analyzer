@@ -1,5 +1,36 @@
 # Release Notes — 空口归因 (user-wireless-analyzer)
 
+## v4.1.5 (2026-12-24) — 诊断口径严谨性校准 · 8×/5×5s Datapath 增量 · 原始 show 全量留存
+
+> 累计汇总 v4.1.1 – v4.1.5（基于 Aruba 7008 / AOS 8.10.0.16 真机与多轮真实样本复盘迭代）。
+
+### 一、采集与留存增强
+- **原始 `show` 命令全量留存**：`aruba_ro.py` 新增线程安全 `RawShowRecorder`，自动保存每次执行的完整 JSON 响应至 `<outdir>/raw/NNNN_<host>_<cmd>.json`，索引写入 `raw/index.jsonl`（覆盖 `ok` / `empty` / `error` / `blocked`）；`app/server.py` 新增 `kind=raw_zip` 一键打包下载。
+- **单终端 Datapath 采样提升至 8 次**：`collect.py` 按 `start (1/8) + 6 次均匀中间快照 (2/8–7/8) + end (8/8)` 采集 `show datapath session table <IP>`，并在 `analyze.py` 中计算五元组字节/包/速率增量与回退防护。
+- **全局 `show datapath session` 5×5s 增量扫描**：结合 `show user-table` 建立 IP→MAC/主机名/AP/ESSID 映射，按总流量与峰值速率输出 Top 20 高流量客户端（自动剔除控制器自身管理 IP）。
+
+### 二、诊断引擎与报告口径校准（消除误报与矛盾）
+- **AP 有线口速率纠偏**：结合 `ifconfig output for <iface>` 的 `RUNNING` 与 `Speed (Mbps) > 0` 筛选活跃链路，修复 AOS 8.10 未连接口（`eth1–eth4` `Unknown/Half`）导致 `eth0: 1000Mbps/Full` 被误报降速的问题。
+- **采集器自身管理流量全链路过滤**：统一剔除发往/来自控制器管理 IP（`host`/`user_host`/`uac_host`）的 `4343`/`443`/`22` 会话，覆盖 `bw_policed`、`unanswered`、`nosyn`、`deny`、`business_deny` 与 `top_delta_flows`；`bw_policed` 交叉核验 `role_rights.has_bw_contract`。
+- **取消上游零回包黑洞误报**：移除将 `Fwd>=2, Rev==0` 直接定性为上游黑洞的判定；HTML/Excel 残留文案统一改为“单向未回包候选”。
+- **`Y(No-SYN)` 严格清洗与观察项降级**：剔除 `noise=true` 与 `pkts==0 && bytes==0` 占位记录（独立计数 `nosyn_zero_placeholder_count`），拆解 `LAN→终端` / `终端→WAN` / `WAN→终端` 方向并比对 `session_delta` 识别正常字节增长会话；无丢包/阻断佐证时仅作观察项，不将 `upstream_net` 升级为 `WARN`。
+- **严格证据语义**：允许主定界输出 **`NO_CONFIRMED_ROOT_CAUSE`**（不强制指认故障域）；`OK` 徽标与结论统一由“已排除”改为 **“未见异常”**。
+- **射频与报告一致性修复**：
+  - WMM 丢包改用绝对量 + 丢包率（`>= 1.0%` 或总量 `>= 100`）双门控；低计数（如 `VO=2`）与健康链路下的链间 SNR 差值仅作观察项，不单独翻转 `client_rf`。
+  - 5GHz 80MHz 相同子信道块（如 `149E` 与 `153E` 同占 `[149,153,157,161]`）分类为 **`cochannel_diff_primary`（同信道块 CCI）**，不再误标为副信道重叠/ACI。
+  - 漫游 Trail 按无向 `(timestamp, sorted([src_bssid, dst_bssid]))` 去重同秒正反向镜像记录。
+  - SSID 密度基线读取 `rv["channel_busy_1s_avg"]`，消除 `—%` 占位符；报告标题诚实标注 **“下行 MCS、双向 PHY Rate 与双 SNR”** 及 **“12 轮采样 → 11 个差分区间”**。
+- **新增文档**：[USER_GUIDE.md](USER_GUIDE.md)（v4.1.5 完整用户使用手册）。
+
+### 三、验证与交付产物
+- 自动化回归测试：`python3 tests/test_regression.py` — **45/45 通过**（共 46 项，1 项本地 `raw/` 回放用例无数据时自动 skip）。
+- 打包产物：
+  - macOS 应用：`app/build/空口归因.app`
+  - macOS 安装镜像：`AirtimeAnalyzer-4.1.5.dmg`（本地构建产物名 `空口归因-4.1.5.dmg`，87,668,692 B，sha256 `327edc102124407cc9a1aed6180eead102b9498669a63f8bc5c9d873e07ec92d`）
+  - Windows 便携包：`AirtimeAnalyzer-4.1.5-Win10-x64.zip`（本地构建产物名 `空口归因-4.1.5-Win10-x64.zip`，12,349,413 B，sha256 `8d0034dc03dc7735b44428a81719ae66006ebf579caabe28f470c888771ed85e`）
+
+---
+
 ## v4.1.0 (2026-12-11) — 大网实测减法重构 · 驱动层按需兜底 · Wireless Forensics Workbench
 
 > **北极星定位**：输入一个 Client MAC，在 60–90 秒内通过 Aruba AOS 8 控制器/AP 纯只读 HTTPS REST API（`showcommand` 白名单，无 SSH，零配置写入），精准定位客户端无线故障根因。宁可诚实输出 `UNKNOWN`，也绝不堆砌噪音或臆测根因。
